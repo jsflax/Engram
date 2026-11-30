@@ -90,11 +90,14 @@ public struct RememberRequest: Sendable, Codable {
     public var isPrivate: Bool
     public var parentId: UUID?
     public var expiresInDays: Int?
+    /// When true, suppresses automatic similarity-based `relates_to` edge creation on insert
+    /// (used for curated reference/card corpora so neighbors do not cross-bleed on traversal).
+    public var skipAutoConnect: Bool
 
     public init(content: String, topic: String? = nil, project: String? = nil,
                 source: String? = nil, importance: Int? = nil,
                 isPrivate: Bool = false, parentId: UUID? = nil,
-                expiresInDays: Int? = nil) {
+                expiresInDays: Int? = nil, skipAutoConnect: Bool = false) {
         self.content = content
         self.topic = topic
         self.project = project
@@ -103,6 +106,7 @@ public struct RememberRequest: Sendable, Codable {
         self.isPrivate = isPrivate
         self.parentId = parentId
         self.expiresInDays = expiresInDays
+        self.skipAutoConnect = skipAutoConnect
     }
 }
 
@@ -132,13 +136,16 @@ public enum RecallMode: String, Sendable, Codable {
 public struct RecallRequest: Sendable, Codable {
     public var query: String
     public var project: String?
+    public var topic: String?
     /// Graph-traversal depth for the Connected section (0–3).
     public var depth: Int
     public var limit: Int
 
-    public init(query: String, project: String? = nil, depth: Int = 1, limit: Int = 5) {
+    public init(query: String, project: String? = nil, topic: String? = nil,
+                depth: Int = 1, limit: Int = 5) {
         self.query = query
         self.project = project
+        self.topic = topic
         self.depth = depth
         self.limit = limit
     }
@@ -185,12 +192,19 @@ public struct AdviseRequest: Sendable, Codable {
     /// The raw prompt/event text — the service extracts content words itself.
     public var prompt: String
     public var project: String?
+    public var topic: String?
+    /// Optional list of topics to recall independently (e.g. 5 per topic, deduplicated)
+    /// so distinct memory classes do not crowd each other out in a single top-K pool.
+    public var topics: [String]?
     /// Overall character budget for the returned block.
     public var budget: Int
 
-    public init(prompt: String, project: String? = nil, budget: Int = 4000) {
+    public init(prompt: String, project: String? = nil, topic: String? = nil,
+                topics: [String]? = nil, budget: Int = 4000) {
         self.prompt = prompt
         self.project = project
+        self.topic = topic
+        self.topics = topics
         self.budget = budget
     }
 }

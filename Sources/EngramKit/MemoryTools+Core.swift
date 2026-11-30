@@ -172,14 +172,16 @@ extension MemoryTools {
             }
 
             // Gather auto-connect candidates (beyond conflict zone, within relatedness threshold)
-            autoConnectCandidates = candidates.compactMap { match in
-                let sameProject = match.object.project == project
-                let conflictThreshold = sameProject ? 0.55 : 0.45  // v2 space: see remember-time comment
-                guard match.distance >= conflictThreshold && match.distance < 1.00 else { return nil }  // v2: related band upper = cosine 0.5; top-3 cap contains noise
-                return (object: match.object, distance: match.distance)
+            if a.skipAutoConnect != true {
+                autoConnectCandidates = candidates.compactMap { match in
+                    let sameProject = match.object.project == project
+                    let conflictThreshold = sameProject ? 0.55 : 0.45  // v2 space: see remember-time comment
+                    guard match.distance >= conflictThreshold && match.distance < 1.00 else { return nil }  // v2: related band upper = cosine 0.5; top-3 cap contains noise
+                    return (object: match.object, distance: match.distance)
+                }
+                autoConnectCandidates.sort { $0.distance < $1.distance }
+                autoConnectCandidates = Array(autoConnectCandidates.prefix(3))
             }
-            autoConnectCandidates.sort { $0.distance < $1.distance }
-            autoConnectCandidates = Array(autoConnectCandidates.prefix(3))
         }
 
         let parentGidValue: UUID? = a.parentId?.value
@@ -692,9 +694,10 @@ extension MemoryTools {
                 let daysSinceAccess = now.timeIntervalSince(m.lastAccessedAt) / 86400.0
                 let recencyBoost = 1.0 - 0.1 * exp(-daysSinceAccess / 30.0)
 
-                // Staleness penalty — never-accessed memories older than 14 days rank lower (up to 20%)
+                // Staleness penalty — never-accessed unrated memories older than 14 days rank lower (up to 20%);
+                // memories with explicit importance (> 0) are exempt.
                 let daysSinceCreation = now.timeIntervalSince(m.createdAt) / 86400.0
-                let stalenessPenalty: Double = (m.accessCount == 0 && daysSinceCreation > 14.0)
+                let stalenessPenalty: Double = (m.importance <= 0 && m.accessCount == 0 && daysSinceCreation > 14.0)
                     ? 1.0 + min((daysSinceCreation - 14.0) / 180.0 * 0.20, 0.20)
                     : 1.0
 

@@ -112,7 +112,7 @@ struct PreCompact: AsyncParsableCommand {
                 cwd: input.cwd,
                 // Remote mode: explicit --mcp-config (cwd-independent wiring)
                 // that also tags the learner's ops for analytics attribution.
-                extraClaudeArgs: RemoteConfig.active?.learnerMcpArgs ?? "",
+                extraClaudeArgs: RemoteConfig.active?.learnerMcpArgs(sessionId: input.sessionId) ?? "",
                 learnerLogContext: LearnerLogContext(sessionId: input.sessionId, trigger: .autoPrecompact)
             )
             hookLog("PreCompact hook: session-learner CLI for project \(project): \(outcome)")

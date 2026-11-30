@@ -34,7 +34,8 @@ struct OnStart: AsyncParsableCommand {
         if let remote = RemoteConfig.active {
             if let result = await RemoteMemory.recallRendered(
                 remote, query: "project overview \(proj)",
-                project: remote.project ?? project) {
+                project: remote.project ?? project,
+                sessionId: input.sessionId) {
                 logRecalledMemories(result, hook: "OnStart")
                 sections.append("## Project context\n\n\(result)")
             }

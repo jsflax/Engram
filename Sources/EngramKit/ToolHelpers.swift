@@ -252,12 +252,14 @@ struct RememberArgs: Decodable {
     let importance: FlexibleInt?
     let parentId: FlexibleUUID?
     let isPrivate: Bool?
+    let skipAutoConnect: Bool?
 
     enum CodingKeys: String, CodingKey {
         case content, topic, project, source, force, importance
         case expiresInDays = "expires_in_days"
         case parentId = "parent_id"
         case isPrivate = "is_private"
+        case skipAutoConnect = "skip_auto_connect"
     }
 }
 

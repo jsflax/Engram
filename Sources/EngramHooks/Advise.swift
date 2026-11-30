@@ -88,7 +88,7 @@ struct Advise: AsyncParsableCommand {
             // fencing, and budgeting; gate-less by design (it runs once per
             // agent event). Returns the full "## Relevant memories" block.
             if let block = await RemoteMemory.advise(
-                remote, prompt: prompt, project: remote.project ?? project) {
+                remote, prompt: prompt, project: remote.project ?? project, sessionId: sid) {
                 sessionLog("Advise(remote): block \(block.count) chars", sessionId: sid)
                 logRecalledMemories(block, hook: "Advise", sessionId: sid)
                 watchdog.append(block)
