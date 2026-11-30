@@ -33,10 +33,15 @@ public enum RecallRanking {
         1.0 - 0.1 * exp(-daysSinceAccess / 30.0)
     }
 
-    /// Staleness penalty: +20% distance for rows never accessed and older
-    /// than 14 days.
-    public static func stalenessPenalty(accessCount: Int, daysSinceCreation: Double) -> Double {
-        (accessCount == 0 && daysSinceCreation > 14.0) ? 1.2 : 1.0
+    /// Staleness penalty: +20% distance for rows with unset importance (0)
+    /// that have never been accessed and are older than 14 days. Rows with an
+    /// explicit importance (> 0) are curated/pinned and exempt from decay.
+    public static func stalenessPenalty(
+        accessCount: Int,
+        daysSinceCreation: Double,
+        importance: Int = 0
+    ) -> Double {
+        (importance <= 0 && accessCount == 0 && daysSinceCreation > 14.0) ? 1.2 : 1.0
     }
 
     public enum ProjectScope: Sendable {
@@ -89,7 +94,7 @@ public enum RecallRanking {
             * frequencyBoost(accessCount: accessCount)
             * importanceBoost(importance: importance)
             * recencyBoost(daysSinceAccess: daysSinceAccess)
-            * stalenessPenalty(accessCount: accessCount, daysSinceCreation: daysSinceCreation)
+            * stalenessPenalty(accessCount: accessCount, daysSinceCreation: daysSinceCreation, importance: importance)
             * feedbackBoost(positive: feedbackPositive, negative: feedbackNegative)
     }
 }
