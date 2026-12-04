@@ -452,6 +452,78 @@ class TranscriptTests(unittest.TestCase):
         for forbidden in ("RECALL_INJECTED", "META_ONLY_SKIP", "CLAUDE_HIDDEN_THINKING", "Bash"):
             self.assertNotIn(forbidden, excerpt.text)
 
+    def test_inline_and_backticked_tag_mentions_never_truncate_user_or_model_prose(self):
+        import importlib.util
+        import sys
+
+        pkg_dir = Path(__file__).resolve().parents[2] / "codex/plugins/engram/scripts/codex_learner"
+        pkg_spec = importlib.util.spec_from_file_location(
+            "_plugin_cl_pkg", pkg_dir / "__init__.py", submodule_search_locations=[str(pkg_dir)]
+        )
+        pkg_mod = importlib.util.module_from_spec(pkg_spec)
+        sys.modules["_plugin_cl_pkg"] = pkg_mod
+        try:
+            pkg_spec.loader.exec_module(pkg_mod)
+            fi_spec = importlib.util.spec_from_file_location("_plugin_cl_pkg.file_identity", pkg_dir / "file_identity.py")
+            fi_mod = importlib.util.module_from_spec(fi_spec)
+            sys.modules["_plugin_cl_pkg.file_identity"] = fi_mod
+            fi_spec.loader.exec_module(fi_mod)
+            setattr(pkg_mod, "file_identity", fi_mod)
+            tr_spec = importlib.util.spec_from_file_location("_plugin_cl_pkg.transcript", pkg_dir / "transcript.py")
+            plugin_transcript = importlib.util.module_from_spec(tr_spec)
+            sys.modules["_plugin_cl_pkg.transcript"] = plugin_transcript
+            tr_spec.loader.exec_module(plugin_transcript)
+        finally:
+            for k in ("_plugin_cl_pkg.transcript", "_plugin_cl_pkg.file_identity", "_plugin_cl_pkg"):
+                sys.modules.pop(k, None)
+
+        conv_id = "f1a2b3c4-d5e6-4789-89ab-cdef01234567"
+        agy_path = Path(self.tmp.name) / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        agy_path.parent.mkdir(parents=True, exist_ok=True)
+
+        user_prose = (
+            "Verify inline unclosed <SYSTEM_MESSAGE>, <EPHEMERAL_MESSAGE>, <ADDITIONAL_METADATA>, "
+            "<USER_SETTINGS_CHANGE>, <system-reminder>, and <USER_REQUEST> mentions plus backticked "
+            "`<SYSTEM_MESSAGE>`, `<EPHEMERAL_MESSAGE>`, `<ADDITIONAL_METADATA>`, `<system-reminder>`, "
+            "and `<USER_REQUEST>` tokens keep TAIL_USER_SENTENCE_INTACT."
+        )
+        model_prose = (
+            "Parses `{step_index, source, type, content, tool_calls}` rows while stripping "
+            "`<SYSTEM_MESSAGE>`, `<EPHEMERAL_MESSAGE>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, "
+            "`<system-reminder>`, and unwrapping `<USER_REQUEST>` without losing "
+            "unclosed <SYSTEM_MESSAGE> or <EPHEMERAL_MESSAGE> or <ADDITIONAL_METADATA> or "
+            "<system-reminder> or <USER_REQUEST> TAIL_MODEL_SENTENCE_INTACT."
+        )
+        rows = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": (
+                    f"<USER_REQUEST>\n{user_prose}\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nHOST_METADATA_MUST_BE_STRIPPED\n</ADDITIONAL_METADATA>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": model_prose,
+            },
+        ]
+        agy_path.write_bytes(b"".join(json.dumps(r).encode("utf-8") + b"\n" for r in rows))
+
+        for reader in (read_excerpt, plugin_transcript.read_excerpt):
+            excerpt = reader(agy_path, 0)
+            self.assertEqual(excerpt.message_count, 2)
+            self.assertIn(user_prose, excerpt.text)
+            self.assertIn(model_prose, excerpt.text)
+            self.assertIn("TAIL_USER_SENTENCE_INTACT.", excerpt.text)
+            self.assertIn("TAIL_MODEL_SENTENCE_INTACT.", excerpt.text)
+            self.assertIn("`<SYSTEM_MESSAGE>`", excerpt.text)
+            self.assertIn("`<USER_REQUEST>`", excerpt.text)
+            self.assertNotIn("HOST_METADATA_MUST_BE_STRIPPED", excerpt.text)
+
 
 if __name__ == "__main__":
     unittest.main()

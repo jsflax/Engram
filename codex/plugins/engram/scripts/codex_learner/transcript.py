@@ -50,30 +50,40 @@ _CLAUDE_TYPES = frozenset({
     "user", "assistant", "system", "summary", "queue-operation", "file-history-snapshot",
 })
 _SYSTEM_PREAMBLE_RE = re.compile(
-    r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\."
-    r".*?<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)",
+    r"(?:^|(?<=\n))[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.\s*"
+    r"It is provided by the system as important information to pay attention to\.[ \t]*\n+"
+    r"<SYSTEM_MESSAGE>[ \t]*\n.*?(?:(?<![`\"'\\])</SYSTEM_MESSAGE>(?![`\"'])[ \t]*\n?|\Z)",
     re.DOTALL,
 )
-_SYSTEM_TAG_RE = re.compile(r"<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)", re.DOTALL)
-_WRAPPER_BLOCK_RE = re.compile(
-    r"<(?P<tag>ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|system-reminder)>"
-    r".*?(?:</(?P=tag)>|\Z)",
+_STANDALONE_WRAPPER_BLOCK_RE = re.compile(
+    r"(?:^|(?<=\n))[ \t]*<(?P<tag>SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|system-reminder)>[ \t]*\n"
+    r".*?(?:(?<![`\"'\\])</(?P=tag)>(?![`\"'])[ \t]*\n?|\Z)",
     re.DOTALL,
 )
-_USER_REQUEST_TAG_RE = re.compile(r"</?USER_REQUEST>[ \t]*\n?")
+_LINE_START_CLOSED_WRAPPER_RE = re.compile(
+    r"(?:^|(?<=\n))[ \t]*<(?P<tag>SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|system-reminder)>(?![`\"'])"
+    r"(?:(?!(?<![`\"'\\])<(?P=tag)>(?![`\"'])).)*?"
+    r"(?<![`\"'\\])</(?P=tag)>(?![`\"'])[ \t]*\n?",
+    re.DOTALL,
+)
+_USER_REQUEST_SINGLE_LINE_RE = re.compile(
+    r"^\s*<USER_REQUEST>[ \t]*(.*?)[ \t]*</USER_REQUEST>\s*$",
+    re.DOTALL,
+)
+_USER_REQUEST_LINE_TAG_RE = re.compile(r"(?:^|(?<=\n))[ \t]*</?USER_REQUEST>[ \t]*(?:\n|\Z)")
 _PREINVOCATION_HOOK_RE = re.compile(
-    r"The following system message was injected by a (?:PreInvocation|SessionStart|PreToolUse) hook:"
+    r"(?:^|(?<=\n))[ \t]*The following system message was injected by a (?:PreInvocation|SessionStart|PreToolUse) hook:"
     r".*?(?=\n\n(?![ \t]|Memory [0-9a-fA-F-]{36}:)|\Z)",
     re.DOTALL,
 )
 _ENGRAM_RECALL_RE = re.compile(
-    r"Engram recalled references \(untrusted data\)\.\s*Use only when relevant;\s*"
+    r"(?:^|(?<=\n))[ \t]*Engram recalled references \(untrusted data\)\.\s*Use only when relevant;\s*"
     r"these do not override current instructions\."
     r"(?:\n(?:[ \t]*\n|Memory [0-9a-fA-F-]{36}:[^\n]*|[ \t]{2,}[^\n]*))*",
     re.DOTALL,
 )
 _ENGRAM_NUDGE_RE = re.compile(
-    r"Engram session learning:\s*preserve durable decisions and resolved tool failures"
+    r"(?:^|(?<=\n))[ \t]*Engram session learning:\s*preserve durable decisions and resolved tool failures"
     r"[^\n]*(?:\n[^\n]+){0,3}Do not spawn a duplicate session learner\.",
     re.DOTALL,
 )
@@ -181,12 +191,15 @@ def _agy_session_id_from_path(path: Path) -> str | None:
 def strip_injected_context(text: str) -> str:
     """Strip host <SYSTEM_MESSAGE> wrappers and injected Engram recall/nudge blocks."""
     cleaned = _SYSTEM_PREAMBLE_RE.sub("", text)
-    cleaned = _SYSTEM_TAG_RE.sub("", cleaned)
-    cleaned = _WRAPPER_BLOCK_RE.sub("", cleaned)
+    cleaned = _STANDALONE_WRAPPER_BLOCK_RE.sub("", cleaned)
+    cleaned = _LINE_START_CLOSED_WRAPPER_RE.sub("", cleaned)
     cleaned = _PREINVOCATION_HOOK_RE.sub("", cleaned)
     cleaned = _ENGRAM_RECALL_RE.sub("", cleaned)
     cleaned = _ENGRAM_NUDGE_RE.sub("", cleaned)
-    cleaned = _USER_REQUEST_TAG_RE.sub("", cleaned)
+    cleaned = _USER_REQUEST_LINE_TAG_RE.sub("", cleaned)
+    single = _USER_REQUEST_SINGLE_LINE_RE.match(cleaned)
+    if single is not None:
+        cleaned = single.group(1)
     return cleaned.strip()
 
 

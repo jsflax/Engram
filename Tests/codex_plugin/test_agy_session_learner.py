@@ -743,6 +743,42 @@ class AgySessionLearnerTests(unittest.TestCase):
         # Wedged Codex session's active marker remains untouched for Codex recovery.
         self.assertTrue((pub_dir / "active.json").exists())
 
+    def test_noncanonical_transcript_path_falls_back_to_canonical_transcript_jsonl(self):
+        conv_id = str(uuid.uuid4())
+        canonical_eof = self._append_agy_rows(
+            conv_id,
+            [
+                {"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "Canonical transcript row " * 8},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Canonical model reply " * 8},
+            ],
+        )
+        canonical_path = self._transcript_path(conv_id).resolve(strict=True)
+        full_path = canonical_path.with_name("transcript_full.jsonl")
+        full_path.write_bytes(canonical_path.read_bytes() + b'{"step_index":2,"source":"MODEL","content":"full"}\n')
+        other_conv = str(uuid.uuid4())
+        self._append_agy_rows(other_conv, [{"step_index": 0, "source": "USER", "content": "other"}])
+
+        # Passing transcript_full.jsonl or mismatched artifactDirectoryPath must NOT fail
+        # with admission_invalid_rollout_layout; it must fall through to canonical transcript.jsonl.
+        proc, _ = self._run_hook_cli(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "transcriptPath": str(full_path),
+                "artifactDirectoryPath": str(self.brain / other_conv),
+                "workspacePaths": [str(self.project)],
+                "cwd": str(self.project),
+                "lastUserInput": "Verify fallback to canonical transcript.jsonl",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        status = self._status_report(conv_id)
+        self.assertEqual(status["learner"]["health"]["metadata_issues"], [])
+        self.assertEqual(status["learner"]["health"]["headline"], "idle")
+        self.assertEqual(status["learner"]["health"]["progress"]["enrollment_frontier_offset"], canonical_eof)
+        enrolled = json.loads((self.learner_dir / "enrollments" / f"{conv_id}.json").read_text())
+        self.assertEqual(enrolled["transcript_path"], str(canonical_path))
+
 
 if __name__ == "__main__":
     unittest.main()

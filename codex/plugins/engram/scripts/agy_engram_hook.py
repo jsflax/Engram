@@ -577,13 +577,14 @@ def _resolve_agy_transcript(
     canonical_sid: str, payload: dict, *, create_if_missing: bool = False
 ) -> tuple[Path, Path] | None:
     brains = _agy_brain_roots()
+    expected_rel = (canonical_sid, ".system_generated", "logs", "transcript.jsonl")
     explicit = payload.get("transcript_path") or payload.get("transcriptPath")
     if isinstance(explicit, str) and explicit.strip():
         try:
             resolved = Path(explicit).expanduser().resolve(strict=True)
             if resolved.is_file():
                 for b in brains:
-                    if resolved.is_relative_to(b):
+                    if resolved.is_relative_to(b) and resolved.relative_to(b).parts == expected_rel:
                         return resolved, b
         except OSError:
             pass
@@ -595,7 +596,7 @@ def _resolve_agy_transcript(
             resolved = candidate.resolve(strict=True)
             if resolved.is_file():
                 for b in brains:
-                    if resolved.is_relative_to(b):
+                    if resolved.is_relative_to(b) and resolved.relative_to(b).parts == expected_rel:
                         return resolved, b
         except OSError:
             pass
