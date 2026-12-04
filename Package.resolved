@@ -1,5 +1,5 @@
 {
-  "originHash" : "95e6a463455fc068e9c4f9c5acc8ce30e966af5cc391bb516b080bfce37fb0e8",
+  "originHash" : "acf0a0264f569bb40c993b69a74e1d235187d524cc92976c218179bc5d9b7bad",
   "pins" : [
     {
       "identity" : "appauth-ios",
@@ -71,24 +71,6 @@
       "state" : {
         "revision" : "5d7d66f647400952b1758b230e019b07c0b4b22a",
         "version" : "4.1.1"
-      }
-    },
-    {
-      "identity" : "lattice",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/jsflax/lattice.git",
-      "state" : {
-        "revision" : "fcd61439b35e0a666af445dc58898f9f59059a54",
-        "version" : "3.1.2"
-      }
-    },
-    {
-      "identity" : "latticecore",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/jsflax/LatticeCore.git",
-      "state" : {
-        "revision" : "16cadca486f73342ea7e1ad8033d41573148772f",
-        "version" : "3.1.3"
       }
     },
     {
@@ -310,7 +292,7 @@
     {
       "identity" : "swift-sdk",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/jsflax/swift-sdk.git",
+      "location" : "https://github.com/modelcontextprotocol/swift-sdk",
       "state" : {
         "revision" : "82951cc9cd05de216e8dd6425f951ce31d76fa0a",
         "version" : "0.13.1"

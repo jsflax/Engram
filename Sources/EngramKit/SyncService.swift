@@ -348,4 +348,116 @@ public enum SyncService {
             configuration: syncedConfig
         )
     }
+
+    // MARK: - Unified Sync v2 (`memory-v2.sqlite`, Lattice 4.0.0)
+
+    /// Canonical unified database path (`<claudeDir>/memory-v2.sqlite`).
+    public static func unifiedDbPath(claudeDir: String) -> String {
+        EngramUnifiedStore.databasePath(claudeDir: claudeDir)
+    }
+
+    /// Unified `memory-v2.sqlite` configuration with interactive busy timeout (2 s)
+    /// and `localHistory: .boundedHeaderRing(maxRows: 8_192)` (`< 640 KiB` ceiling).
+    public static func unifiedConfiguration(
+        dbPath: String,
+        isReadOnly: Bool = false
+    ) -> Lattice.Configuration {
+        EngramUnifiedStore.configuration(
+            fileURL: URL(fileURLWithPath: dbPath),
+            migration: engramMigrations,
+            busyTimeoutMs: daemonHubBusyTimeoutMs,
+            isReadOnly: isReadOnly
+        )
+    }
+
+    /// Converts an HTTP(S) or WS(S) Engram server base URL into the multiplexed
+    /// Sync v2 WebSocket endpoint (`/sync/v2`).
+    public static func syncV2Endpoint(from baseEndpoint: String) -> URL {
+        let trimmed = baseEndpoint.hasSuffix("/") ? String(baseEndpoint.dropLast()) : baseEndpoint
+        let ws = trimmed
+            .replacingOccurrences(of: "https://", with: "wss://")
+            .replacingOccurrences(of: "http://", with: "ws://")
+        return URL(string: "\(ws)/sync/v2")!
+    }
+
+    /// Computes the set of Sync v2 scope keys to subscribe on the single multiplexed
+    /// WebSocket session. `"local:private"` is NEVER included.
+    public static func initialSyncV2Scopes(
+        userId: UUID?,
+        personalSyncEnabled: Bool,
+        permittedGroupIds: [UUID]
+    ) -> [String] {
+        var scopes: [String] = []
+        if personalSyncEnabled, let userId {
+            scopes.append(EngramScope.personal(userId).key)
+        }
+        let uniqueGroups = Set(permittedGroupIds).sorted {
+            $0.uuidString.lowercased() < $1.uuidString.lowercased()
+        }
+        for gid in uniqueGroups {
+            scopes.append(EngramScope.group(gid).key)
+        }
+        return scopes
+    }
+
+    /// Opens the single unified `memory-v2.sqlite` store, optionally running the
+    /// non-destructive copy-forward migrator from legacy `memory.sqlite` /
+    /// `sync/memory-synced.sqlite` / `sync/group-*.sqlite` first.
+    public static func openUnifiedLattice(
+        claudeDir: String,
+        userId: UUID? = nil,
+        migrateLegacy: Bool = true,
+        extraModels: [any Model.Type] = [],
+        isReadOnly: Bool = false,
+        log: (String) -> Void = { _ in }
+    ) throws -> Lattice {
+        if migrateLegacy && !isReadOnly {
+            let report = try EngramV2Migrator.migrateIfNeeded(
+                claudeDir: claudeDir,
+                userId: userId,
+                migration: engramMigrations,
+                log: log
+            )
+            if report.status == .migrated {
+                log("Migrated legacy Engram stores into memory-v2.sqlite (\(report.memoriesCopied) memories, \(report.edgesCopied) edges)")
+            }
+        }
+        let dbURL = EngramUnifiedStore.databaseURL(claudeDir: claudeDir)
+        return try EngramUnifiedStore.open(
+            fileURL: dbURL,
+            extraModels: extraModels,
+            migration: engramMigrations,
+            busyTimeoutMs: daemonHubBusyTimeoutMs,
+            isReadOnly: isReadOnly
+        )
+    }
+
+    /// Attaches binary Sync v2 (`lattice.sync.v2`) onto the open unified store,
+    /// subscribing ONLY to the entitled `"personal:<uid>"` and `"group:<gid>"` scopes
+    /// (never `"local:private"`).
+    public static func enableUnifiedSyncV2(
+        on lattice: Lattice,
+        endpoint: URL,
+        authToken: String,
+        clientId: String,
+        userId: UUID?,
+        personalSyncEnabled: Bool,
+        permittedGroupIds: [UUID]
+    ) throws {
+        let scopes = initialSyncV2Scopes(
+            userId: userId,
+            personalSyncEnabled: personalSyncEnabled,
+            permittedGroupIds: permittedGroupIds
+        )
+        let config = SyncV2Configuration(
+            endpoint: endpoint,
+            auth: .bearer(authToken),
+            clientId: clientId,
+            initialScopes: scopes,
+            enableZstd: false,
+            enableIntern: true,
+            autoReconnect: true
+        )
+        try lattice.enableSyncV2(config)
+    }
 }

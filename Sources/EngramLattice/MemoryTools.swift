@@ -35,6 +35,7 @@ struct MemoryToolsDiagnostics: Sendable {
 /// - **graph**: View a memory's neighborhood in the knowledge graph.
 public actor MemoryTools {
     package let privateGraphOnly: Bool
+    package let unifiedStoreMode: Bool
     package let graphBinding: AgentMemoryBinding?
     package let sharedGraphNames: [UUID: String]
     let diagnostics: MemoryToolsDiagnostics
@@ -173,8 +174,29 @@ public actor MemoryTools {
         self.init(localRef: localRef, syncedRef: syncedRef, groupRefs: groupRefs,
                   embedder: embedder, identity: identity,
                   enableLocalMutationOperations: enableLocalMutationOperations,
-                  privateGraphOnly: privateGraphOnly, graphBinding: graphBinding,
+                  privateGraphOnly: privateGraphOnly, unifiedStoreMode: false,
+                  graphBinding: graphBinding,
                   sharedGraphNames: sharedGraphNames, diagnostics: .live)
+    }
+
+    /// Unified Sync v2 (`memory-v2.sqlite`) initializer backed by `Lattice 4.0.0`
+    /// `ScopedLattice`. Operates on ONE shared SQLite store with `scopeKey`
+    /// partitioning (`"local:private"`, `"personal:<uid>"`, `"group:<gid>"`),
+    /// eliminating multi-DB `ATTACH` chains and per-group spoke files.
+    public init(unifiedRef: LatticeThreadSafeReference,
+                embedder: any Embedder,
+                identity: any IdentityProviding = GroupDirectoryIdentityProvider(),
+                enableLocalMutationOperations: Bool = false) {
+        self.init(localRef: unifiedRef, syncedRef: nil, groupRefs: [],
+                  embedder: embedder, identity: identity,
+                  enableLocalMutationOperations: enableLocalMutationOperations,
+                  privateGraphOnly: false, unifiedStoreMode: true,
+                  graphBinding: nil, sharedGraphNames: [:], diagnostics: .live)
+    }
+
+    /// Returns a `ScopedLattice` view over the underlying store for `scope`.
+    public func scopedView(_ scope: EngramScope) -> ScopedLattice {
+        localLattice.scoped(scope)
     }
 
     /// Keep handle opening actor-isolated while allowing confined diagnostics.
@@ -185,10 +207,12 @@ public actor MemoryTools {
          identity: any IdentityProviding = GroupDirectoryIdentityProvider(),
          enableLocalMutationOperations: Bool = false,
          privateGraphOnly: Bool = false,
+         unifiedStoreMode: Bool = false,
          graphBinding: AgentMemoryBinding? = nil,
          sharedGraphNames: [UUID: String] = [:],
          diagnostics: MemoryToolsDiagnostics) {
         self.privateGraphOnly = privateGraphOnly
+        self.unifiedStoreMode = unifiedStoreMode
         self.graphBinding = graphBinding
         self.sharedGraphNames = sharedGraphNames
         self.diagnostics = diagnostics
@@ -464,6 +488,10 @@ public actor MemoryTools {
     /// render unlabelled and unfenced straight into an advise injection.
     func isForeignAuthored(_ mem: Memory) -> Bool {
         if let author = mem.authorUserId { return author != currentUserId }
+        if unifiedStoreMode {
+            if case .group = EngramScopeManager.scope(of: mem) { return true }
+            return false
+        }
         guard !groupSpokes.isEmpty, let globalId = mem.globalId else { return false }
         return !isHubResident(globalId)
     }
@@ -501,6 +529,11 @@ public actor MemoryTools {
     /// Powers the recall `[via:GroupName]` provenance marker — "which of my
     /// graphs did this memory come from".
     func spokeResidentGroupId(_ globalId: UUID) -> UUID? {
+        if unifiedStoreMode {
+            guard let mem = localLattice.objects(Memory.self)
+                .where({ $0.globalId == globalId }).first else { return nil }
+            return EngramScopeManager.scope(of: mem)?.groupId
+        }
         if let cached = spokeResidency[globalId] { return cached }
         var found: UUID? = nil
         for spoke in liveGroupSpokes() {
@@ -515,11 +548,11 @@ public actor MemoryTools {
         return found
     }
 
-    /// ` [via:GroupName]` for spoke-resident rows, "" otherwise. Renders
-    /// AFTER `[by:]` — the recall-log parser anchors on `[id:` plus the
+    /// ` [via:GroupName]` for spoke-resident (or unified group-scoped) rows, "" otherwise.
+    /// Renders AFTER `[by:]` — the recall-log parser anchors on `[id:` plus the
     /// first bracket pair, so trailing markers are invisible to it.
     func viaMarker(for globalId: UUID) -> String {
-        guard !groupSpokes.isEmpty,
+        guard unifiedStoreMode || !groupSpokes.isEmpty,
               let gid = spokeResidentGroupId(globalId) else { return "" }
         let name = GroupDirectory.groupName(for: gid)
             ?? String(gid.uuidString.prefix(8))
@@ -567,6 +600,9 @@ public actor MemoryTools {
     /// shared graph (they LWW-replicate to every member).
     func isGroupShared(_ mem: Memory) -> Bool {
         guard !mem.isPrivate else { return false }
+        if unifiedStoreMode, EngramScopeManager.scope(of: mem)?.groupId != nil {
+            return true
+        }
         guard let config = localLattice.objects(SyncConfig.self)
             .where({ $0.project == mem.project }).first else { return false }
         return !config.exposedGroups.isEmpty
@@ -672,6 +708,25 @@ public actor MemoryTools {
         if let cached = queryProjectCache[localProject] { return cached }
         var names: Set<String> = [localProject]
         let me = currentUserId
+        if unifiedStoreMode,
+           localLattice.modelTypes.contains(where: { $0.entityName == GroupProjectMap.entityName }) {
+            let myRows = localLattice.objects(GroupProjectMap.self)
+                .where { $0.localProject == localProject }
+                .snapshot()
+                .filter { me == nil || $0.memberUserId == me }
+            // Group canonical project mappings per scope so unrelated groups never collide.
+            var canonicalByScope: [String: Set<String>] = [:]
+            for row in myRows {
+                let sk = EngramScopeManager.scopeKey(of: row)
+                canonicalByScope[sk, default: []].insert(row.groupProject)
+            }
+            for (scopeKey, canonical) in canonicalByScope {
+                for row in localLattice.scoped(scopeKey).objects(GroupProjectMap.self).snapshot()
+                where canonical.contains(row.groupProject) {
+                    names.insert(row.localProject)
+                }
+            }
+        }
         for spoke in liveGroupSpokes() {
             // My canonical name(s) for this local project in THIS group.
             let canonical = Set(spoke.lattice.objects(GroupProjectMap.self)

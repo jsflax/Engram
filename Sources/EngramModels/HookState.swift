@@ -36,6 +36,8 @@ public final class HookState {
         case agentSessionLearningGate = "agent.sessionLearning.gate"
         /// Append-only recovery metadata leaves the original uncertain receipt intact.
         case agentSessionLearningRecovery = "agent.sessionLearning.recovery"
+        /// Idempotent copy-forward migration marker for unified `memory-v2.sqlite` (Sync v2 / Epoch 10).
+        case syncV2MigrationMarker = "syncV2.migrationMarker"
     }
 
     /// The state key.

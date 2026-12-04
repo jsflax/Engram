@@ -180,18 +180,21 @@ final class SyncManager {
 
             let current = syncPolicy(for: project)
             let newPolicy: SyncConfig.Policy = current == .sync ? .local : .sync
+            let me = GroupDirectory.currentUserId()
 
-            // Update SyncConfig row in memory.db
-            if let existing = localLattice.objects(SyncConfig.self)
-                .where({ $0.project == project }).first {
-                existing.policy = newPolicy
-                existing.updatedAt = Date()
-            } else {
-                do { try localLattice.add(SyncConfig(project: project, policy: newPolicy)) }
-                catch { print("[SyncManager] toggleProject: SyncConfig insert failed: \(error)"); return }
+            do {
+                _ = try EngramScopeManager.setProjectSyncPolicy(
+                    project,
+                    policy: newPolicy,
+                    userId: me,
+                    in: localLattice
+                )
+            } catch {
+                print("[SyncManager] toggleProject: failed updating SyncConfig/scopes: \(error)")
+                return
             }
 
-            // Rebuild filter and push to localLattice — Lattice's reconcile_sync_filter handles catch-up
+            // Legacy IPC filter update remains safe/no-op when running on unified Sync v2.
             let filter = SyncService.buildSyncFilter(from: localLattice)
             localLattice.updateSyncFilter(filter)
             
@@ -219,38 +222,31 @@ final class SyncManager {
         /// when the daemon has created it.
         func setGroupExposure(project: String, groupId: UUID, exposed: Bool) {
             guard let localLattice else { return }
-            let gid = groupId.uuidString
-
-            if let existing = localLattice.objects(SyncConfig.self)
-                .where({ $0.project == project }).first {
-                var groups = existing.exposedGroups
-                if exposed { groups.insert(gid) } else { groups.remove(gid) }
-                existing.exposedGroups = groups
-                existing.updatedAt = Date()
-            } else if exposed {
-                do {
-                    try localLattice.add(SyncConfig(project: project, policy: .local,
-                                                    exposedTeams: [gid]))
-                } catch {
-                    print("[SyncManager] setGroupExposure: SyncConfig insert failed: \(error)")
-                    return
+            let me = GroupDirectory.currentUserId()
+            do {
+                if exposed {
+                    _ = try EngramScopeManager.exposeProject(
+                        project,
+                        to: groupId,
+                        userId: me,
+                        in: localLattice
+                    )
+                } else {
+                    _ = try EngramScopeManager.unexposeProject(
+                        project,
+                        from: groupId,
+                        userId: me,
+                        retractExisting: false,
+                        in: localLattice
+                    )
                 }
+            } catch {
+                print("[SyncManager] setGroupExposure failed: \(error)")
+                return
             }
 
-            guard exposed else { return }
-            if let me = GroupDirectory.currentUserId() {
-                // .snapshot() materializes BEFORE mutating: the live cursor
-                // paginates by re-running the WHERE with a moving OFFSET, so
-                // writing authorUserId inside iteration shrinks the match
-                // set under the cursor and silently skips alternating
-                // batch-size blocks of rows.
-                for memory in localLattice.objects(Memory.self)
-                    .where({ $0.project == project && $0.authorUserId == nil })
-                    .snapshot() {
-                    memory.authorUserId = me
-                }
-                writeGroupProjectMap(groupId: groupId, localProject: project, me: me)
-            }
+            guard exposed, let me else { return }
+            writeGroupProjectMap(groupId: groupId, localProject: project, me: me)
         }
 
         /// Upsert this member's local→group project mapping into the group

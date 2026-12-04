@@ -204,8 +204,16 @@ func projectName(from cwd: String?) -> String? {
     cwd.flatMap { URL(fileURLWithPath: $0).lastPathComponent }
 }
 
-/// Standard database path.
+/// Standard database path. Prefers unified `memory-v2.sqlite` unless explicitly
+/// overridden via `CLAUDE_MEMORY_DB` (falling back to legacy `memory.sqlite` if
+/// `memory-v2.sqlite` has not been created yet).
 var defaultDbPath: String {
-    ProcessInfo.processInfo.environment["CLAUDE_MEMORY_DB"]
-        ?? NSHomeDirectory() + "/.claude/memory.sqlite"
+    if let override = ProcessInfo.processInfo.environment["CLAUDE_MEMORY_DB"] {
+        return override
+    }
+    let unified = NSHomeDirectory() + "/.claude/memory-v2.sqlite"
+    if FileManager.default.fileExists(atPath: unified) {
+        return unified
+    }
+    return NSHomeDirectory() + "/.claude/memory.sqlite"
 }

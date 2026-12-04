@@ -43,10 +43,9 @@ let package = Package(
     dependencies: [
         // Preserve the Codex client-capability decoding fix in the owned SDK.
         .package(url: "https://github.com/jsflax/swift-sdk.git", exact: "0.13.1"),
-        // Wave 0 baseline convergence: released Lattice 3.1.2 + LatticeCore 3.1.3
-        // (S12 read-only legacy column-subset ATTACH + shared Linux inotify + CAPI 1.2).
-        .package(url: "https://github.com/jsflax/lattice.git", exact: "3.1.2"),
-        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "3.1.3"),
+        // LOCAL-DEV-OVERRIDE: Wave 3C local worktree paths for Lattice 4.0.0 + LatticeCore 4.0.0
+        .package(path: "../wt-syncv2-lattice-v4"), // LOCAL-DEV-OVERRIDE
+        .package(path: "../wt-syncv2-core-v4"), // LOCAL-DEV-OVERRIDE
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.3"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", from: "2.0.0"),
@@ -104,7 +103,7 @@ let package = Package(
         .target(
             name: "EngramModels",
             dependencies: [
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             swiftSettings: [
                 .interoperabilityMode(.Cxx),
@@ -118,7 +117,7 @@ let package = Package(
                 "EngramModels",
                 "EngramMemoryCore",
                 .product(name: "MCP", package: "swift-sdk"),
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             resources: [
                 .copy("Resources/RecallGateClassifier.mlmodelc"),
@@ -139,7 +138,7 @@ let package = Package(
             dependencies: [
                 "EngramKit",
                 .product(name: "MCP", package: "swift-sdk"),
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             swiftSettings: [
                 .interoperabilityMode(.Cxx),
@@ -154,7 +153,7 @@ let package = Package(
                 "EngramMetalShaders",
                 "CEngramSceneTypes",
                 "EngramRealityKit",
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "GoogleSignIn", package: "GoogleSignIn-iOS"),
                 .product(name: "GoogleSignInSwift", package: "GoogleSignIn-iOS"),
@@ -188,7 +187,7 @@ let package = Package(
                 "EngramMemoryCore",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .target(name: "EngramKit", condition: .when(platforms: [.macOS])),
-                .product(name: "Lattice", package: "lattice",
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4",
                          condition: .when(platforms: [.macOS])),
             ],
             swiftSettings: [
@@ -199,7 +198,7 @@ let package = Package(
             name: "EngramDaemon",
             dependencies: [
                 "EngramKit",
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             swiftSettings: [
@@ -231,7 +230,7 @@ let package = Package(
             dependencies: [
                 "EngramRealityKit", "EngramSceneKit", "EngramMetalShaders",
                 "EngramKit",
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             resources: [.copy("Resources/mascot.usdz")],
             swiftSettings: [.interoperabilityMode(.Cxx)],
@@ -251,7 +250,7 @@ let package = Package(
                 "EngramTestSupport",
                 "EngramMemoryCore",
                 "EngramMemoryContract",
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             swiftSettings: [
                 .interoperabilityMode(.Cxx),
@@ -275,7 +274,7 @@ let package = Package(
                 "EngramFoundationModels",
                 "EngramKit",
                 "EngramMemoryCore",
-                .product(name: "Lattice", package: "lattice"),
+                .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
             ],
             resources: [
                 .copy("Resources/engram_memory.fmadapter"),
@@ -297,7 +296,7 @@ package.targets.append(contentsOf: [
     .target(name: "EngramLattice", dependencies: [
         "EngramModels", "EngramMemoryCore",
         .product(name: "MCP", package: "swift-sdk"),
-        .product(name: "Lattice", package: "lattice"),
+        .product(name: "Lattice", package: "wt-syncv2-lattice-v4"),
     ], swiftSettings: [.interoperabilityMode(.Cxx)],
         linkerSettings: [.linkedFramework("NaturalLanguage", .when(platforms: [.macOS, .iOS]))]),
     .target(name: "EngramCoreML", dependencies: [

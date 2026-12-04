@@ -46,9 +46,12 @@ signal(SIGINT) { _ in _exit(0) }
 /// Override the bundled embedding model with a custom path (optional).
 let modelPath = ProcessInfo.processInfo.environment["CLAUDE_MEMORY_MODEL"]
 
-/// Database location. Defaults to ~/.claude/memory.sqlite
-let dbPath = ProcessInfo.processInfo.environment["CLAUDE_MEMORY_DB"]
-    ?? NSHomeDirectory() + "/.claude/memory.sqlite"
+/// Database location. Defaults to unified `~/.claude/memory-v2.sqlite` (Sync v2 /
+/// Lattice 4.0.0 ScopedLattice). Explicit `CLAUDE_MEMORY_DB` overrides are honored.
+let explicitDbPath = ProcessInfo.processInfo.environment["CLAUDE_MEMORY_DB"]
+let defaultClaudeDir = NSHomeDirectory() + "/.claude"
+let dbPath = explicitDbPath ?? SyncService.unifiedDbPath(claudeDir: defaultClaudeDir)
+let usesUnifiedStore = explicitDbPath == nil || dbPath.hasSuffix("/" + EngramUnifiedStore.databaseFileName)
 
 // Ensure parent directory exists
 let dbDir = (dbPath as NSString).deletingLastPathComponent
@@ -118,15 +121,26 @@ let localLattice: Lattice
 
 refreshPlannerStatistics(at: dbPath)
 do {
-    var localConfig: Lattice.Configuration = .init(fileURL: URL(fileURLWithPath: dbPath), migration: engramMigrations)
+    if usesUnifiedStore {
+        _ = try? EngramV2Migrator.migrateIfNeeded(
+            claudeDir: dbDir,
+            userId: GroupDirectory.currentUserId(),
+            migration: engramMigrations,
+            log: log
+        )
+    }
+    var localConfig = EngramUnifiedStore.configuration(
+        fileURL: URL(fileURLWithPath: dbPath),
+        migration: engramMigrations,
+        busyTimeoutMs: mcpBusyTimeoutMs
+    )
     localConfig.busyTimeoutMs = mcpBusyTimeoutMs
     try MemoryOperationLedger.preflightLocalStore(at: URL(fileURLWithPath: dbPath))
     localLattice = try Lattice(
-        for: [Memory.self, Edge.self, Checkpoint.self, HookState.self, SessionState.self, SyncConfig.self]
-            + MemoryOperationLedger.localModels,
+        for: EngramUnifiedStore.schema + MemoryOperationLedger.localModels,
         configuration: localConfig)
     try MemoryOperationLedger(lattice: localLattice).bootstrapStoreID()
-    log("Database at \(dbPath)")
+    log("Database at \(dbPath) (unified=\(usesUnifiedStore), localHistory=boundedHeaderRing(8192))")
 } catch {
     log("EXIT: Failed to initialize database at \(dbPath): \(error)")
     exit(1)
@@ -137,64 +151,69 @@ do {
 let embedder = EmbeddingService(modelPath: modelPath)
 await embedder.startLoading()
 
-// MARK: - Init Synced Lattice (optional)
+// MARK: - Init Secondary Stores (legacy multi-DB override only)
 
 let syncedLattice: Lattice?
-let claudeDir = (dbPath as NSString).deletingLastPathComponent
-let syncedDbPath = SyncService.syncedDbPath(claudeDir: claudeDir)
-if FileManager.default.fileExists(atPath: syncedDbPath) {
-    refreshPlannerStatistics(at: syncedDbPath)
-    var syncedConfig: Lattice.Configuration = .init(
-        fileURL: URL(fileURLWithPath: syncedDbPath),
-        migration: engramMigrations
-    )
-    syncedConfig.busyTimeoutMs = mcpBusyTimeoutMs
-    syncedLattice = try? Lattice(
-        Memory.self, Edge.self, SyncConfig.self,
-        configuration: syncedConfig
-    )
-    if syncedLattice != nil {
-        log("Synced database at \(syncedDbPath)")
+var groupRefs: [MemoryTools.GroupSpokeRef] = []
+if !usesUnifiedStore {
+    let claudeDir = (dbPath as NSString).deletingLastPathComponent
+    let syncedDbPath = SyncService.syncedDbPath(claudeDir: claudeDir)
+    if FileManager.default.fileExists(atPath: syncedDbPath) {
+        refreshPlannerStatistics(at: syncedDbPath)
+        let syncedConfig = EngramUnifiedStore.configuration(
+            fileURL: URL(fileURLWithPath: syncedDbPath),
+            migration: engramMigrations,
+            busyTimeoutMs: mcpBusyTimeoutMs
+        )
+        syncedLattice = try? Lattice(
+            Memory.self, Edge.self, SyncConfig.self,
+            configuration: syncedConfig
+        )
+        if syncedLattice != nil {
+            log("Synced database at \(syncedDbPath)")
+        } else {
+            log("Failed to open synced database at \(syncedDbPath)")
+        }
     } else {
-        log("Failed to open synced database at \(syncedDbPath)")
+        syncedLattice = nil
+    }
+
+    for spoke in SyncService.discoverGroupSpokes(claudeDir: claudeDir) {
+        let spokeConfig = EngramUnifiedStore.configuration(
+            fileURL: URL(fileURLWithPath: spoke.path),
+            migration: engramMigrations,
+            busyTimeoutMs: mcpBusyTimeoutMs
+        )
+        guard let lattice = try? Lattice(
+            Memory.self, Edge.self, GroupProjectMap.self,
+            configuration: spokeConfig
+        ) else {
+            log("Failed to open group spoke at \(spoke.path)")
+            continue
+        }
+        groupRefs.append(.init(groupId: spoke.groupId, path: spoke.path,
+                               ref: lattice.sendableReference))
+        log("Group spoke \(spoke.groupId.uuidString) at \(spoke.path)")
     }
 } else {
     syncedLattice = nil
 }
 
-// MARK: - Init Group Spokes (optional)
-
-// Reads are MEMBERSHIP-scoped: every group spoke on this machine joins the
-// recall union, regardless of what this member has exposed (exposure gates
-// only what LEAVES the machine). Spoke files are daemon-owned — their
-// presence IS the feature flag, and a revoked membership is a rename the
-// per-read stat() guard picks up. Plain opens: no WSS, no IPC.
-var groupRefs: [MemoryTools.GroupSpokeRef] = []
-for spoke in SyncService.discoverGroupSpokes(claudeDir: claudeDir) {
-    var spokeConfig: Lattice.Configuration = .init(fileURL: URL(fileURLWithPath: spoke.path),
-                                                   migration: engramMigrations)
-    spokeConfig.busyTimeoutMs = mcpBusyTimeoutMs
-    guard let lattice = try? Lattice(
-        Memory.self, Edge.self, GroupProjectMap.self,
-        configuration: spokeConfig
-    ) else {
-        log("Failed to open group spoke at \(spoke.path)")
-        continue
-    }
-    groupRefs.append(.init(groupId: spoke.groupId, path: spoke.path,
-                           ref: lattice.sendableReference))
-    log("Group spoke \(spoke.groupId.uuidString) at \(spoke.path)")
-}
-
 // MARK: - MCP Server
 
-let tools = MemoryTools(
-    localRef: localLattice.sendableReference,
-    syncedRef: syncedLattice?.sendableReference,
-    groupRefs: groupRefs,
-    embedder: embedder,
-    enableLocalMutationOperations: true
-)
+let tools: MemoryTools = usesUnifiedStore
+    ? MemoryTools(
+        unifiedRef: localLattice.sendableReference,
+        embedder: embedder,
+        enableLocalMutationOperations: true
+    )
+    : MemoryTools(
+        localRef: localLattice.sendableReference,
+        syncedRef: syncedLattice?.sendableReference,
+        groupRefs: groupRefs,
+        embedder: embedder,
+        enableLocalMutationOperations: true
+    )
 
 // Open independent handles before accepting requests; failures propagate out
 // of startup without leaving a partially prepared MemoryTools instance live.

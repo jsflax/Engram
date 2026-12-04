@@ -128,11 +128,20 @@ extension MemoryTools {
             // scheduler. A plain nil-isolated open can share a cached native
             // connection with another caller. Use its reference to open an
             // independent, scheduler-free handle, as the primary stores do.
-            // Deliberately do not inherit WSS credentials or IPC targets.
+            // Deliberately do not inherit WSS credentials or IPC targets, but DO
+            // preserve the store's effective localHistory mode so opening this
+            // secondary handle never downgrades a Sync v1 `.fullAuditLog` graph's
+            // triggers to `.boundedHeaderRing`.
+            let effectiveLocalHistory: LocalHistoryMode =
+                (!configuration.localHistoryWasCustomized
+                 && (configuration.wssEndpoint != nil || !(configuration.ipcTargets?.isEmpty ?? true)))
+                ? .fullAuditLog
+                : configuration.localHistory
             let opener = try Lattice(
                 isolation: nil, for: localLattice.modelTypes,
                 configuration: .init(fileURL: url, migration: configuration.migration,
-                                     busyTimeoutMs: Self.accessStatBusyTimeoutMs))
+                                     busyTimeoutMs: Self.accessStatBusyTimeoutMs,
+                                     localHistory: effectiveLocalHistory))
             guard let handle = try opener.sendableReference.resolveIndependent() else { return nil }
             accessStatLattice = handle
             return handle

@@ -110,26 +110,73 @@ struct EngramDaemon: AsyncParsableCommand {
         log("Auth loaded (endpoint: \(credentials.endpoint))")
         DaemonStatus.write(state: "starting", detail: "Credentials loaded.")
 
-        // 3. Open localLattice on memory.sqlite
-        let dbPath = claudeDir + "/memory.sqlite"
-        let channel = "engram-sync"
+        // 3. Unified Sync v2 store (`memory-v2.sqlite`, Lattice 4.0.0 ScopedLattice +
+        //    8,192-row bounded header-only AuditLog ring < 640 KiB).
+        let dbPath = SyncService.unifiedDbPath(claudeDir: claudeDir)
 
-        // Compact BEFORE enabling IPC — forceCompactHistory resets replication
-        // slot cursors in the DB, but an already-initialized IPC synchronizer
-        // caches the old cursor in memory and ignores the reset.
-        // Open a plain Lattice (no IPC), compact, then close() to evict from
-        // the LatticeCache so the real open (with IPC) gets a fresh instance.
-        if nuclearCompact {
-            log("Nuclear compaction: wiping sync state...")
-            let compactConfig = Lattice.Configuration(
-                fileURL: URL(fileURLWithPath: dbPath),
-                migration: engramMigrations
+        // Fetch group memberships + selfUserId FIRST so migration and Sync v2
+        // scope subscriptions know `"personal:<uid>"` and `"group:<gid>"`.
+        // A fetch failure falls back to cached groups.json (offline); ONLY an
+        // authoritative fetch may evict departed group scopes.
+        var memberships: [GroupDirectorySync.Membership] = []
+        var selfUserId: UUID?
+        var membershipsAuthoritative = false
+        do {
+            let snapshot = try await GroupDirectorySync.fetch(
+                endpoint: credentials.endpoint, token: credentials.token)
+            try? GroupDirectorySync.write(snapshot, claudeDir: claudeDir)
+            memberships = snapshot.groups
+            selfUserId = snapshot.selfUserId
+            membershipsAuthoritative = true
+            log("Groups: \(memberships.count) membership(s) fetched")
+        } catch GroupDirectorySync.FetchError.unauthorized {
+            let cached = GroupDirectory.load(from: URL(fileURLWithPath:
+                (SyncService.syncedDbPath(claudeDir: claudeDir) as NSString)
+                    .deletingLastPathComponent + "/groups.json"))
+            memberships = (cached?.groups ?? []).map {
+                GroupDirectorySync.Membership(id: $0.id, name: $0.name, parentId: $0.parentId,
+                                              myRole: $0.myRole, root: $0.root ?? false)
+            }
+            selfUserId = cached?.selfUserId
+            log("Groups: unauthorized — keeping cached directory (\(memberships.count) group(s)); NOT evicting group scopes")
+        } catch {
+            let cached = GroupDirectory.load(from: URL(fileURLWithPath:
+                (SyncService.syncedDbPath(claudeDir: claudeDir) as NSString)
+                    .deletingLastPathComponent + "/groups.json"))
+            memberships = (cached?.groups ?? []).map {
+                GroupDirectorySync.Membership(id: $0.id, name: $0.name, parentId: $0.parentId,
+                                              myRole: $0.myRole, root: $0.root ?? false)
+            }
+            selfUserId = cached?.selfUserId
+            log("Groups: fetch failed (\(error)) — using cached directory (\(memberships.count) group(s))")
+        }
+
+        // Non-destructive, idempotent copy-forward migration from legacy
+        // `memory.sqlite` / `sync/memory-synced.sqlite` / `sync/group-*.sqlite`
+        // into `memory-v2.sqlite` (legacy files stay strictly read-only/untouched).
+        do {
+            let report = try EngramV2Migrator.migrateIfNeeded(
+                claudeDir: claudeDir,
+                userId: selfUserId,
+                migration: engramMigrations,
+                log: log
             )
+            if report.status == .migrated {
+                log("Migrated legacy stores -> memory-v2.sqlite: \(report.memoriesCopied) memories, \(report.edgesCopied) edges, scopes=\(report.scopesPopulated)")
+            }
+        } catch {
+            log("Legacy -> memory-v2.sqlite migration failed: \(error)")
+            flock(lockFd, LOCK_UN)
+            close(lockFd)
+            throw ExitCode.failure
+        }
+
+        if nuclearCompact {
+            log("Nuclear compaction: resetting Sync v2 watermarks & vacuuming memory-v2.sqlite...")
             do {
-                let compactLattice = try Lattice(
-                    Memory.self, Edge.self, Checkpoint.self,
-                    HookState.self, SessionState.self, SyncConfig.self,
-                    configuration: compactConfig
+                let compactLattice = try EngramUnifiedStore.open(
+                    fileURL: URL(fileURLWithPath: dbPath),
+                    migration: engramMigrations
                 )
                 compactLattice.forceCompactHistory()
                 compactLattice.vacuum()
@@ -144,84 +191,16 @@ struct EngramDaemon: AsyncParsableCommand {
             }
         }
 
-        // Group memberships FIRST: `ipcTargets` is configuration-time only,
-        // so the hub must know every channel before it opens. A fetch
-        // failure falls back to the last-written groups.json (offline) and
-        // finally to personal-only — corrected at the next membership poll.
-        var memberships: [GroupDirectorySync.Membership] = []
-        var selfUserId: UUID?
-        // "I asked the server and it told me" vs "I could not ask". ONLY the
-        // former may drive spoke retirement: retireDepartedSpokes reads an
-        // empty set as "this user is in no groups" and quarantines every
-        // spoke + wipes its hub channel state. A 401 on an expired token
-        // would otherwise destroy every group's local mirror (and the
-        // GroupProjectMap rows that live nowhere else) and force a full
-        // re-download once the token refreshes.
-        var membershipsAuthoritative = false
-        do {
-            let snapshot = try await GroupDirectorySync.fetch(
-                endpoint: credentials.endpoint, token: credentials.token)
-            try? GroupDirectorySync.write(snapshot, claudeDir: claudeDir)
-            memberships = snapshot.groups
-            selfUserId = snapshot.selfUserId
-            membershipsAuthoritative = true
-            log("Groups: \(memberships.count) membership(s) fetched")
-        } catch GroupDirectorySync.FetchError.unauthorized {
-            // Same treatment as any other failure: a rejected token says
-            // nothing about membership. Fall back to the cached directory so
-            // an expired token degrades to "stale groups" rather than "no
-            // groups" — the poll corrects it once auth recovers.
-            let cached = GroupDirectory.load(from: URL(fileURLWithPath:
-                (SyncService.syncedDbPath(claudeDir: claudeDir) as NSString)
-                    .deletingLastPathComponent + "/groups.json"))
-            memberships = (cached?.groups ?? []).map {
-                GroupDirectorySync.Membership(id: $0.id, name: $0.name, parentId: $0.parentId,
-                                              myRole: $0.myRole, root: $0.root ?? false)
-            }
-            selfUserId = cached?.selfUserId
-            log("Groups: unauthorized — keeping cached directory (\(memberships.count) group(s)); NOT retiring spokes")
-        } catch {
-            let cached = GroupDirectory.load(from: URL(fileURLWithPath:
-                (SyncService.syncedDbPath(claudeDir: claudeDir) as NSString)
-                    .deletingLastPathComponent + "/groups.json"))
-            memberships = (cached?.groups ?? []).map {
-                GroupDirectorySync.Membership(id: $0.id, name: $0.name, parentId: $0.parentId,
-                                              myRole: $0.myRole, root: $0.root ?? false)
-            }
-            selfUserId = cached?.selfUserId
-            log("Groups: fetch failed (\(error)) — using cached directory (\(memberships.count) group(s))")
-        }
-
-        // Personal entitlement decides whether the PERSONAL spoke may open.
-        // Group seats are billed separately, so a user with no personal
-        // subscription but a paid group seat is a first-class persona:
-        // their group sync must work while /sync (personal) stays closed —
-        // opening it would loop on 402 and paint a false error state.
-        // Unknown (server unreachable) is treated as ENABLED so a transient
-        // outage never silently downgrades a paying user to group-only.
+        // Personal entitlement decides whether `"personal:<uid>"` is subscribed.
         let personalSyncEnabled = await GroupDirectorySync.fetchPersonalSyncEnabled(
             endpoint: credentials.endpoint, token: credentials.token) ?? true
 
         if !personalSyncEnabled && memberships.isEmpty {
-            // Nothing to sync — but do NOT exit: launchd will not restart a
-            // clean exit, and the user may subscribe or accept an invite at
-            // any moment. Idle and re-check on the same cadence as the
-            // membership poll.
-            //
-            // Free tier still deserves the current embedding space: without
-            // this sweep, an updated binary embeds QUERIES with the new
-            // model while stored rows stay in the old space — silent recall
-            // degradation with no error anywhere. Plain open (no IPC):
-            // there is nothing to relay to, and close() evicts the cache
-            // entry so a later entitlement restart reopens fresh.
             do {
-                let sweepConfig = Lattice.Configuration(
+                let sweepLattice = try EngramUnifiedStore.open(
                     fileURL: URL(fileURLWithPath: dbPath),
-                    migration: engramMigrations)
-                let sweepLattice = try Lattice(
-                    Memory.self, Edge.self, Checkpoint.self,
-                    HookState.self, SessionState.self, SyncConfig.self,
-                    configuration: sweepConfig)
+                    migration: engramMigrations
+                )
                 let report = try await EmbeddingMigration.runIfNeeded(on: sweepLattice, log: log)
                 if report.reembedded > 0 {
                     log("Embedding migration (idle path): re-embedded \(report.reembedded) memories")
@@ -243,69 +222,36 @@ struct EngramDaemon: AsyncParsableCommand {
                     log("Entitlements changed (personal: \(personalNow), groups: \(groupsNow.count)) — restarting")
                     flock(lockFd, LOCK_UN)
                     close(lockFd)
-                    Darwin.exit(1)   // launchd restarts on non-zero
+                    Darwin.exit(1)
                 }
             }
         }
         if !personalSyncEnabled {
-            log("Personal sync disabled (no active personal subscription) — running GROUP-ONLY with \(memberships.count) spoke(s)")
+            log("Personal sync disabled (no active personal subscription) — running GROUP-ONLY with \(memberships.count) scope(s)")
         }
 
-        // Now open with IPC — replication slot cursor will be 0 after nuclear compact.
-        // One IPC target per sync destination: the personal spoke plus one
-        // per group. Every filter is set HERE, at configuration time — a
-        // spoke that connects before its filter arrives would run
-        // unfiltered, which on a group channel is a cross-group leak
-        // (Stage A2). Independent filters on one database is exactly what
-        // Stage A1's per-sync_id sync set made correct.
-        var hubTargets: [Lattice.IPCSyncTarget] = [
-            .init(channel: channel, syncFilter: SyncService.buildSyncFilter(from: hubFilterSource(dbPath)))
-        ]
-        for membership in memberships {
-            hubTargets.append(.init(
-                channel: SyncService.groupChannel(membership.id),
-                syncFilter: SyncService.buildGroupSyncFilter(
-                    from: hubFilterSource(dbPath), groupId: membership.id),
-                // Stage A4: un-exposing must not delete what the group has.
-                narrowingEmitsRemovals: false))
-        }
-        // Give each hub BEGIN the same 2 s acquisition budget as an MCP
-        // writer. Sync delivery can make multiple bounded attempts; this
-        // setting does not promise priority or a whole-delivery deadline.
-        let localConfig = SyncService.daemonHubConfiguration(dbPath: dbPath, ipcTargets: hubTargets)
-
-        let localLattice: Lattice
+        // 4. Open ONE unified `memory-v2.sqlite` (`localHistory: .boundedHeaderRing(maxRows: 8_192)`).
+        let unifiedLattice: Lattice
         do {
-            localLattice = try Lattice(
-                Memory.self, Edge.self, Checkpoint.self,
-                HookState.self, SessionState.self, SyncConfig.self,
-                configuration: localConfig
+            unifiedLattice = try SyncService.openUnifiedLattice(
+                claudeDir: claudeDir,
+                userId: selfUserId,
+                migrateLegacy: false,
+                log: log
             )
         } catch {
-            log("Failed to open local database: \(error)")
+            log("Failed to open unified database at \(dbPath): \(error)")
             flock(lockFd, LOCK_UN)
             close(lockFd)
             throw ExitCode.failure
         }
-
-        // 4. Normal compaction (non-nuclear) — safe with IPC already active
-        if !nuclearCompact {
-            log("Compacting history before sync...")
-            SyncService.compactBeforeSync(localLattice, log: log)
-            // Self-heal a machine carrying the Aug 2026 audit explosion:
-            // users who never run `memory-sync repair-audit` recover on
-            // their next daemon start. No-op below the threshold.
-            SyncService.healAuditLog(localLattice, log: log)
+        unifiedLattice.onQueryError { message in
+            log("unified query failed (degraded to empty result): \(message)")
         }
 
-        // 4b. Embedding-space migration (v2 mean-pooling, Aug 2026): re-embed
-        //     stored vectors with the fixed model before serving. The hub is
-        //     open WITH ipcTargets, so updated vectors relay to spokes/server
-        //     like any field update. Cheap no-op when the marker is current;
-        //     a failure logs and continues — recall degrades (mixed spaces)
-        //     but sync must not be held hostage by a model-load problem.
+        // 4b. Embedding-space convergence across all scopes in ONE sweep.
         do {
-            let report = try await EmbeddingMigration.runIfNeeded(on: localLattice, log: log)
+            let report = try await EmbeddingMigration.runIfNeeded(on: unifiedLattice, log: log)
             if report.reembedded > 0 {
                 DaemonStatus.write(state: "starting",
                                    detail: "Re-embedded \(report.reembedded) memories (space v\(EmbeddingSpace.currentVersion)).")
@@ -314,120 +260,32 @@ struct EngramDaemon: AsyncParsableCommand {
             log("Embedding migration failed (will retry next start): \(error)")
         }
 
-        // 5. Filters were applied at configuration time (above). Refresh
-        //    them per channel now that the hub is open with real data —
-        //    per-channel, never the fan-to-all overload, which would
-        //    overwrite every group's filter with one of them (Stage A2).
-        localLattice.updateSyncFilter(SyncService.buildSyncFilter(from: localLattice),
-                                      forChannel: channel)
-        for membership in memberships {
-            localLattice.updateSyncFilter(
-                SyncService.buildGroupSyncFilter(from: localLattice, groupId: membership.id),
-                forChannel: SyncService.groupChannel(membership.id))
-        }
-        log("Sync filters applied (personal + \(memberships.count) group channel(s))")
-
-        // 6. Open syncedLattice with WSS + IPC (in daemon-owned sync/ directory).
-        //    Skipped entirely for the group-only persona — see above.
-        let syncedDbPath = SyncService.syncedDbPath(claudeDir: claudeDir)
-        var syncedLattice: Lattice?
-        if personalSyncEnabled {
-            guard let opened = SyncService.openSyncedLattice(
-                claudeDir: claudeDir,
-                authToken: credentials.token,
-                wssEndpoint: credentials.wssEndpoint,
-                channel: channel
-            ) else {
-                log("Failed to open synced database")
-                flock(lockFd, LOCK_UN)
-                close(lockFd)
-                throw ExitCode.failure
-            }
-            syncedLattice = opened
-            log("Synced lattice opened (WSS: \(credentials.wssEndpoint), db: \(syncedDbPath))")
-        }
-
-        // 6b. Group spokes — one per membership. Held for the daemon's
-        //     lifetime; a dropped reference would tear down the sync
-        //     threads that make the spoke a live mirror.
-        var groupSpokes: [UUID: Lattice] = [:]
-        // What the BILLING gate decided at startup, per group. The poll
-        // compares against this rather than against "is a spoke running",
-        // because a spoke can be absent for reasons that have nothing to do
-        // with billing (a corrupt or locked spoke file, a failed migration)
-        // — and conflating the two turns one unopenable spoke into a
-        // permanent 5-minute restart loop that also tears down personal sync.
+        // 5. Evaluate per-group billing entitlements and prepare active Sync v2 scopes.
+        //    `"local:private"` is NEVER subscribed on Sync v2.
+        var permittedGroupIds: [UUID] = []
         var startupPermitted: [UUID: Bool] = [:]
+        var groupNamesById: [UUID: String] = [:]
         for membership in memberships {
-            // Billing gate BEFORE connecting: a lapsed group subscription
-            // makes the relay answer 402 at the WebSocket upgrade, which
-            // reaches the client only as an untyped error string and would
-            // reconnect-loop forever. Ask the server instead, and publish
-            // `payment_required` — a first-class state the sidebar renders
-            // as a billing banner, never as a red failure.
+            groupNamesById[membership.id] = membership.name
             let billing = await GroupDirectorySync.fetchGroupSubscriptionStatus(
                 endpoint: credentials.endpoint, token: credentials.token, groupId: membership.id)
-            startupPermitted[membership.id] = GroupDirectorySync.groupSyncPermitted(status: billing)
-            guard GroupDirectorySync.groupSyncPermitted(status: billing) else {
-                log("Group spoke SKIPPED (billing \(billing ?? "unknown")): \(membership.name)")
+            let permitted = GroupDirectorySync.groupSyncPermitted(status: billing)
+            startupPermitted[membership.id] = permitted
+            guard permitted else {
+                log("Group scope SKIPPED (billing \(billing ?? "unknown")): \(membership.name)")
                 DaemonStatus.writeSpoke(groupId: membership.id, name: membership.name,
                                         state: "payment_required",
                                         detail: "Team sync paused — subscription \(billing ?? "inactive")")
                 continue
             }
-            guard let spoke = SyncService.openGroupLattice(
-                claudeDir: claudeDir,
-                groupId: membership.id,
-                authToken: credentials.token,
-                wssBase: credentials.httpBase,
-                selfUserId: selfUserId
-            ) else {
-                log("Group spoke FAILED to open: \(membership.name) (\(membership.id))")
-                DaemonStatus.writeSpoke(groupId: membership.id, name: membership.name,
-                                        state: "error", detail: "could not open spoke database")
-                continue
-            }
-            groupSpokes[membership.id] = spoke
-            // Embedding-space convergence for SHARED graphs. The hub sweep
-            // (step 4b) never touches spokes, so after the v2 cutover a
-            // member queries in v2 against spoke rows still written in v1 —
-            // shared memories silently vanish from recall while personal
-            // ones rank fine (observed live: [via:] rows gone until the
-            // spoke was swept, then back at 0.587).
-            //
-            // Markerless by necessity (a spoke's schema is
-            // [Memory, Edge, GroupProjectMap]; writing HookState there
-            // would be denied by the group relay's write policy and wedge
-            // the channel), so a sentinel FILE keeps it once-per-space —
-            // otherwise every daemon start would re-embed and re-upload
-            // every teammate's rows. Rows arriving later from members still
-            // on v1 converge when THEIR daemon re-embeds and relays.
-            let sweptMarker = claudeDir + "/sync/.embed-v\(EmbeddingSpace.currentVersion)-"
-                + membership.id.uuidString
-            if !FileManager.default.fileExists(atPath: sweptMarker) {
-                do {
-                    let report = try await EmbeddingMigration.runIfNeeded(
-                        on: spoke, useMarker: false, log: log)
-                    FileManager.default.createFile(atPath: sweptMarker, contents: nil)
-                    if report.reembedded > 0 {
-                        log("Group spoke re-embedded to space v\(EmbeddingSpace.currentVersion): \(membership.name) (\(report.reembedded) rows)")
-                    }
-                } catch {
-                    // No marker written — retried next start. A spoke stuck
-                    // in the old space degrades shared recall but must never
-                    // block sync.
-                    log("Group spoke re-embed failed (\(membership.name)): \(error)")
-                }
-            }
-            // decision 13 backstop: an exposure recorded while the spoke did
-            // not exist yet (visualizer toggle or `memory-sync expose` before
-            // the daemon's first multi-spoke run) has its GroupProjectMap row
-            // written HERE, when the spoke first opens. Idempotent upsert.
+            permittedGroupIds.append(membership.id)
+            // Backstop: upsert GroupProjectMap directly into `group:<gid>` scope for exposed projects.
             if let me = selfUserId {
                 let gidString = membership.id.uuidString
-                for config in localLattice.objects(SyncConfig.self).snapshot()
-                    where config.exposedGroups.contains(gidString) {
-                    GroupProjectMapWriter.upsert(into: spoke, me: me,
+                let groupScoped = unifiedLattice.scoped(.group(membership.id))
+                for config in unifiedLattice.objects(SyncConfig.self).snapshot()
+                    where config.exposedGroups.contains(gidString) || config.exposedGroups.contains(gidString.lowercased()) {
+                    GroupProjectMapWriter.upsert(into: groupScoped, me: me,
                                                  localProject: config.project) { log($0) }
                 }
             }
@@ -436,105 +294,112 @@ struct EngramDaemon: AsyncParsableCommand {
                                     detail: billing == "past_due"
                                         ? "Subscription past due — sync continues during the grace period"
                                         : nil)
-            log("Group spoke opened: \(membership.name) → group-\(membership.id.uuidString).sqlite")
         }
-        // Retire spokes for groups we are no longer in: quarantine by rename
-        // so MCP discovery stops attaching them immediately (the file stays
-        // for forensics), and drop the channel's sync bookkeeping so its
-        // stale confirmations can't collapse entries the live channels still
-        // need (Stage A6).
-        //
-        // Gated on an AUTHORITATIVE membership list. Retiring on a cached or
-        // failed fetch would let one bad token wipe every group mirror.
+
+        // Evict departed group scopes locally (`EVICT != DELETE` — zero upstream deletes)
+        // ONLY when the membership list came authoritatively from the server.
         if membershipsAuthoritative {
-            retireDepartedSpokes(claudeDir: claudeDir,
-                                 activeGroupIds: Set(memberships.map(\.id)),
-                                 hub: localLattice)
-        } else {
-            log("Skipping spoke retirement — membership list is cached, not authoritative")
-        }
-
-        // 7. Observe SyncConfig changes — rebuild filter dynamically
-        // A SyncConfig write can change the personal policy OR a project's
-        // group exposure — both live in the same row, so every channel is
-        // rebuilt, each against its own filter.
-        let observedGroupIds = memberships.map(\.id)
-        let syncConfigObserver = localLattice.observe(SyncConfig.self) { _ in
-            localLattice.updateSyncFilter(SyncService.buildSyncFilter(from: localLattice),
-                                          forChannel: channel)
-            for groupId in observedGroupIds {
-                localLattice.updateSyncFilter(
-                    SyncService.buildGroupSyncFilter(from: localLattice, groupId: groupId),
-                    forChannel: SyncService.groupChannel(groupId))
-            }
-            log("Sync filters rebuilt (SyncConfig changed)")
-        }
-
-        // 8. Wire sync error, state, and progress logging
-        // Lattice 1.x: the callback registrations became AsyncStreams.
-        // Consume them in detached tasks that live as long as the daemon.
-        // Sealed-query failures (lattice 1.4.1) log rather than pass
-        // silently — a degraded read under memory pressure should be
-        // findable in the daemon log.
-        localLattice.onQueryError { message in
-            log("hub query failed (degraded to empty result): \(message)")
-        }
-        syncedLattice?.onQueryError { message in
-            log("synced query failed (degraded to empty result): \(message)")
-        }
-        let ipcProgressStream = localLattice.syncProgressStream
-        Task.detached {
-            for await progress in ipcProgressStream {
-                log("IPC relay: acked=\(progress.acked) total=\(progress.totalUpload) pending=\(progress.pendingUpload) uploading=\(progress.isUploading)")
-            }
-        }
-
-        if let syncedLattice {
-        syncedLattice.onSyncError { error in
-            log("WSS error: \(error)")
-            DaemonStatus.write(state: "error", detail: "\(error)")
-        }
-
-        syncedLattice.onSyncStateChange { connected in
-            log("WSS \(connected ? "connected" : "disconnected")")
-            DaemonStatus.write(state: connected ? "connected" : "disconnected", detail: nil)
-        }
-
-        let wssProgressStream = syncedLattice.syncProgressStream
-        Task.detached {
-            for await progress in wssProgressStream {
-                if progress.isUploading {
-                    log("WSS upload [\(progress.syncId)]: \(progress.acked)/\(progress.totalUpload) (\(progress.pendingUpload) pending)")
+            do {
+                let evicted = try EngramScopeManager.evictDepartedGroups(
+                    activeGroupIds: Set(memberships.map(\.id)),
+                    in: unifiedLattice
+                )
+                for (gid, result) in evicted {
+                    log("Evicted departed group scope group:\(gid.uuidString.lowercased()) (\(result.totalRowsDeleted) local rows)")
                 }
-                // Record last activity + pending depth for the health file. A
-                // fully-acked idle progress event is the "caught up" signal.
-                DaemonStatus.write(state: "connected",
-                                   detail: nil,
-                                   pendingUpload: progress.pendingUpload,
-                                   didSync: progress.acked > 0 && progress.pendingUpload == 0)
+            } catch {
+                log("Failed to evict departed group scopes: \(error)")
             }
-        }
         } else {
-            // Group-only: there is no personal WSS to report on, so publish
-            // a state the UI can render as healthy rather than leaving the
-            // health file stuck on "starting" forever.
-            DaemonStatus.write(state: "connected",
-                               detail: "Group sync only (no personal subscription)")
+            log("Skipping departed group eviction — membership list is cached, not authoritative")
         }
 
-        // 8b. Membership poll — group changes rebuild the channel set via
-        //     a launchd-backed restart (ipcTargets are config-time only).
+        // Reconcile any pending SyncConfig scope assignments before connecting Sync v2.
+        if let moved = try? EngramScopeManager.reconcileAllScopes(in: unifiedLattice, userId: selfUserId), moved > 0 {
+            log("Reconciled \(moved) memory scope assignment(s) before Sync v2 connect")
+        }
+
+        // 6. Wire Sync v2 callbacks & enable binary Sync v2 (`lattice.sync.v2`)
+        //    over ONE multiplexed WebSocket (`/sync/v2`).
+        let groupNamesSnapshot = groupNamesById
+        unifiedLattice.onSyncV2Error { error in
+            log("Sync v2 error: \(error)")
+            DaemonStatus.write(state: "error", detail: error)
+        }
+        unifiedLattice.onSyncV2StateChange { state in
+            log("Sync v2 state: \(state)")
+            switch state {
+            case .ready:
+                DaemonStatus.write(state: "connected", detail: nil, didSync: true)
+            case .connecting, .awaitingHelloAck:
+                DaemonStatus.write(state: "starting", detail: "Connecting Sync v2...")
+            case .disconnected, .closing, .closed:
+                DaemonStatus.write(state: "disconnected", detail: nil)
+            }
+        }
+        unifiedLattice.onSyncV2ScopeState { event in
+            log("Sync v2 scope \(event.scopeKey): status=\(event.status) seq=\(event.watermarkSeq) \(event.errorMessage)")
+            if case .group(let gid) = EngramScope(key: event.scopeKey) {
+                let name = groupNamesSnapshot[gid] ?? gid.uuidString
+                let state = event.status.isDenied ? "error" : "connected"
+                let detail = event.errorMessage.isEmpty ? nil : event.errorMessage
+                DaemonStatus.writeSpoke(groupId: gid, name: name, state: state, detail: detail)
+            }
+        }
+
+        let clientId = "engram-daemon-\(Host.current().localizedName ?? "mac")"
+        do {
+            try SyncService.enableUnifiedSyncV2(
+                on: unifiedLattice,
+                endpoint: credentials.syncV2Endpoint,
+                authToken: credentials.token,
+                clientId: clientId,
+                userId: selfUserId,
+                personalSyncEnabled: personalSyncEnabled,
+                permittedGroupIds: permittedGroupIds
+            )
+            let scopes = SyncService.initialSyncV2Scopes(
+                userId: selfUserId,
+                personalSyncEnabled: personalSyncEnabled,
+                permittedGroupIds: permittedGroupIds
+            )
+            log("Sync v2 enabled (endpoint: \(credentials.syncV2Endpoint), db: \(dbPath), scopes: \(scopes.joined(separator: ", ")))")
+        } catch {
+            log("Failed to enable Sync v2: \(error)")
+            flock(lockFd, LOCK_UN)
+            close(lockFd)
+            throw ExitCode.failure
+        }
+
+        // 7. Observe SyncConfig changes — reconcile `scopeKey` moves dynamically.
+        let observedUserId = selfUserId
+        let unifiedRef = unifiedLattice.sendableReference
+        let syncConfigObserver = unifiedLattice.observe(SyncConfig.self) { _ in
+            guard let lattice = unifiedRef.resolve() else { return }
+            do {
+                let moved = try EngramScopeManager.reconcileAllScopes(in: lattice, userId: observedUserId)
+                if moved > 0 {
+                    log("SyncConfig changed — moved \(moved) memory row(s) across scopes")
+                }
+            } catch {
+                log("SyncConfig scope reconciliation failed: \(error)")
+            }
+        }
+
+        // 8. Dynamic membership poll — subscribes new groups, unsubscribes billing-paused
+        //    groups, and evicts departed groups IN PLACE over Sync v2 (zero process restart).
         startMembershipPoll(claudeDir: claudeDir,
                             credentials: credentials,
+                            unifiedRef: unifiedRef,
                             knownGroupIds: Set(memberships.map(\.id)),
-                            startupPermitted: startupPermitted,
-                            lockFd: lockFd)
+                            startupPermitted: startupPermitted)
 
         // Handle graceful shutdown
         signal(SIGTERM, SIG_IGN)
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termSource.setEventHandler {
             log("SIGTERM received, shutting down...")
+            try? unifiedRef.resolve()?.disableSyncV2()
             DaemonStatus.write(state: "stopped", detail: "SIGTERM")
             flock(lockFd, LOCK_UN)
             close(lockFd)
@@ -546,14 +411,15 @@ struct EngramDaemon: AsyncParsableCommand {
         let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         intSource.setEventHandler {
             log("SIGINT received, shutting down...")
+            try? unifiedRef.resolve()?.disableSyncV2()
             flock(lockFd, LOCK_UN)
             close(lockFd)
             Darwin.exit(0)
         }
         intSource.resume()
 
-        // 9. File watchdog — detect if synced DB is deleted and restart
-        let watchdogFd = Darwin.open(syncedDbPath, O_RDONLY)
+        // 9. File watchdog — detect if unified memory-v2.sqlite is deleted/renamed and restart
+        let watchdogFd = Darwin.open(dbPath, O_RDONLY)
         if watchdogFd >= 0 {
             let watchdog = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: watchdogFd,
@@ -563,12 +429,11 @@ struct EngramDaemon: AsyncParsableCommand {
             watchdog.setEventHandler {
                 let events = watchdog.data
                 if events.contains(.delete) || events.contains(.rename) {
-                    log("CRITICAL: Synced database was deleted/renamed — restarting daemon")
-                    DaemonStatus.write(state: "restarting", detail: "synced DB deleted")
+                    log("CRITICAL: Unified memory-v2.sqlite was deleted/renamed — restarting daemon")
+                    DaemonStatus.write(state: "restarting", detail: "unified DB deleted")
                     Darwin.close(watchdogFd)
                     flock(lockFd, LOCK_UN)
                     Darwin.close(lockFd)
-                    // Exit with failure so launchd restarts us
                     Darwin.exit(1)
                 }
             }
@@ -577,44 +442,19 @@ struct EngramDaemon: AsyncParsableCommand {
             }
             watchdog.resume()
         } else {
-            log("Warning: Could not open synced DB for file monitoring")
+            log("Warning: Could not open unified DB for file monitoring")
         }
 
-        log("Sync daemon running (PID \(ProcessInfo.processInfo.processIdentifier))")
+        log("Sync v2 daemon running (PID \(ProcessInfo.processInfo.processIdentifier))")
         DaemonStatus.write(state: "running",
                            detail: "PID \(ProcessInfo.processInfo.processIdentifier)")
 
-        // 10. Sit forever — launchd manages lifecycle.
-        //
-        // Parked ASYNCHRONOUSLY, not with dispatchMain(). `run()` on an
-        // @main AsyncParsableCommand executes on a cooperative-pool thread,
-        // and dispatch_main() from a non-main thread is a hard client crash
-        // (DISPATCH_CLIENT_CRASH "dispatch_main() must be called on the main
-        // thread") — measured here as SIGTRAP/exit 133, which under launchd's
-        // KeepAlive(SuccessfulExit: false) is a permanent restart loop that
-        // kills the SyncConfig observer microseconds after registering it
-        // (so `memory-sync expose` would silently never take effect).
-        //
-        // The Swift async-main runtime already drains the dispatch main queue
-        // on the real main thread, so the `.main`-queue DispatchSources above
-        // (SIGTERM handler, synced-DB watchdog) keep firing — verified with a
-        // standalone repro before this change.
+        // 10. Sit forever — bounded header ring keeps AuditLog < 640 KiB forever;
+        //     hourly pass only runs bounded WAL checkpoint + pinned-WAL self-diagnosis.
         while true {
             try await Task.sleep(for: .seconds(3600))
             withExtendedLifetime(syncConfigObserver) {}
-            // Periodic compaction (Aug 2026 incident, fix 2d): floors now
-            // advance between restarts (empty-pass advance in the core), so
-            // startup-only compaction left reclaimed history sitting until
-            // the next daemon restart — run it hourly. Bounded checkpoint
-            // after: compaction deletes are WAL writes, and the unbounded
-            // TRUNCATE variant would hold the writer gate against readers.
-            SyncService.compactAndCheckpoint(localLattice, context: "Hourly hub compaction", log: log)
-            if let synced = syncedLattice {
-                SyncService.compactAndCheckpoint(synced, context: "Hourly synced compaction", log: log)
-            }
-            // H4 (Aug 2026 incident): self-diagnose a pinned hub WAL, so
-            // the next wedged-reader recurrence is a log line and a status
-            // field instead of a two-day mystery.
+            _ = unifiedLattice.checkpointBounded()
             diagnoseWalPinned(dbPath: dbPath)
         }
     }
@@ -769,6 +609,9 @@ struct SyncCredentials {
             .replacingOccurrences(of: "http://", with: "ws://")
         return URL(string: "\(ws)/sync")!
     }
+    var syncV2Endpoint: URL {
+        SyncService.syncV2Endpoint(from: endpoint)
+    }
 }
 
 /// Outcome of a bounded Keychain read.
@@ -890,82 +733,23 @@ func keychainLoad(service: String, account: String,
     return box.get()
 }
 
-// MARK: - Group spoke lifecycle
+// MARK: - Dynamic Sync v2 Membership Poll
 
-/// Opens the hub read-only-ish for filter construction BEFORE the real
-/// (IPC-carrying) open. Filters must exist at configuration time, but the
-/// SyncConfig rows that define them live in the very database being opened —
-/// so read them through a separate plain handle first.
-private func hubFilterSource(_ dbPath: String) -> Lattice {
-    // Plain open: no IPC, no WSS. Same file, so the row set is identical.
-    (try? Lattice(
-        Memory.self, Edge.self, Checkpoint.self,
-        HookState.self, SessionState.self, SyncConfig.self,
-        configuration: .init(fileURL: URL(fileURLWithPath: dbPath),
-                             migration: engramMigrations)
-    )) ?? {
-        // Unreachable in practice (the caller opens the same file moments
-        // later and exits on failure); an in-memory stand-in keeps filter
-        // construction total rather than crashing the daemon.
-        try! Lattice(Memory.self, Edge.self, SyncConfig.self,
-                     configuration: .init(storage: .memory()))
-    }()
-}
-
-/// Quarantine spokes for groups this user is no longer in, and retire their
-/// hub channel state.
-///
-/// Rename rather than delete: MCP discovery globs `group-*.sqlite`, so the
-/// rename stops attachment at once (combined with readLattice's per-call
-/// liveness check, a kicked member's live sessions stop serving group data
-/// at the next recall) while the file survives for forensics.
-private func retireDepartedSpokes(claudeDir: String, activeGroupIds: Set<UUID>, hub: Lattice) {
-    let syncDir = (SyncService.syncedDbPath(claudeDir: claudeDir) as NSString)
-        .deletingLastPathComponent
-    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: syncDir) else { return }
-    for entry in entries where entry.hasPrefix("group-") && entry.hasSuffix(".sqlite") {
-        let idString = String(entry.dropFirst("group-".count).dropLast(".sqlite".count))
-        guard let groupId = UUID(uuidString: idString), !activeGroupIds.contains(groupId) else {
-            continue
-        }
-        // Stage A6: a dead channel's stale sync_state/sync_set rows can let
-        // an audit entry collapse before a LIVE channel relayed it (silent
-        // relay loss), and its stale pending rows pin entries forever.
-        hub.removeSyncChannelState(ipcChannel: SyncService.groupChannel(groupId))
-        let from = syncDir + "/" + entry
-        let to = SyncService.revokedGroupDbPath(claudeDir: claudeDir, groupId: groupId)
-        try? FileManager.default.removeItem(atPath: to)
-        do {
-            try FileManager.default.moveItem(atPath: from, toPath: to)
-            // WAL/SHM siblings follow the database.
-            for suffix in ["-wal", "-shm"] {
-                try? FileManager.default.moveItem(atPath: from + suffix, toPath: to + suffix)
-            }
-            log("Group spoke retired (membership ended): \(entry) → \(to as NSString).lastPathComponent")
-        } catch {
-            log("Group spoke retire FAILED for \(entry): \(error)")
-        }
-    }
-}
-
-/// Poll memberships; relaunch when the set changes.
-///
-/// `ipcTargets` are configuration-time only in the core, so a membership
-/// change cannot be applied in place — the daemon writes the refreshed
-/// directory, then exits NON-zero so launchd restarts it with the new
-/// channel set. Exiting is safe: the hub is a durable queue, and the
-/// restart re-reads every filter from SyncConfig.
+/// Polls group memberships & billing state and updates Sync v2 scope subscriptions
+/// IN PLACE (`subscribe` / `unsubscribe` / `evict`) on the single unified `memory-v2.sqlite`
+/// handle without restarting the daemon or juggling spoke files.
 private func startMembershipPoll(
     claudeDir: String,
     credentials: SyncCredentials,
-    knownGroupIds: Set<UUID>,
-    startupPermitted: [UUID: Bool],
-    lockFd: Int32
+    unifiedRef: LatticeThreadSafeReference,
+    knownGroupIds initialGroupIds: Set<UUID>,
+    startupPermitted initialPermitted: [UUID: Bool]
 ) {
     Task.detached {
+        var knownGroupIds = initialGroupIds
+        var permittedMap = initialPermitted
+
         while true {
-            // Wake early when the visualizer requests a refresh after an
-            // interactive membership change.
             var slept = 0
             while slept < 300 {
                 try? await Task.sleep(for: .seconds(5))
@@ -980,48 +764,58 @@ private func startMembershipPoll(
                 let snapshot = try await GroupDirectorySync.fetch(
                     endpoint: credentials.endpoint, token: credentials.token)
                 try? GroupDirectorySync.write(snapshot, claudeDir: claudeDir)
-                // Billing can change without membership changing — a lapse
-                // must pause the spoke and a payment must resume it. Both
-                // require the restart path (spokes are opened at startup).
+                guard let lattice = unifiedRef.resolve() else { continue }
+
+                let currentIds = Set(snapshot.groups.map(\.id))
+                let addedIds = currentIds.subtracting(knownGroupIds)
+                let removedIds = knownGroupIds.subtracting(currentIds)
+
+                // Evict departed groups locally (`EVICT != DELETE`).
+                for gid in removedIds {
+                    do {
+                        let evicted = try lattice.evict(scopeKey: EngramScope.group(gid).key)
+                        log("Group membership ended — evicted local scope group:\(gid.uuidString.lowercased()) (\(evicted.totalRowsDeleted) rows)")
+                    } catch {
+                        log("Failed to evict departed group scope \(gid.uuidString): \(error)")
+                    }
+                    permittedMap.removeValue(forKey: gid)
+                }
+
+                // Subscribe newly added or newly permitted groups; unsubscribe lapsed ones.
                 for membership in snapshot.groups {
                     let billing = await GroupDirectorySync.fetchGroupSubscriptionStatus(
                         endpoint: credentials.endpoint, token: credentials.token,
                         groupId: membership.id)
                     let permitted = GroupDirectorySync.groupSyncPermitted(status: billing)
-                    // Compare against the DECISION made at startup, not
-                    // against whether a spoke happens to be running: a group
-                    // whose spoke failed to open for a non-billing reason
-                    // would otherwise look like a billing transition on every
-                    // single poll and restart the daemon forever. A group
-                    // this poll has never seen (just joined) has no startup
-                    // decision — the membership check below handles it.
-                    guard let wasPermitted = startupPermitted[membership.id] else { continue }
-                    if permitted != wasPermitted {
-                        log("Group billing changed for \(membership.name) (\(billing ?? "unknown")) — restarting")
-                        DaemonStatus.write(state: "restarting", detail: "group billing changed")
-                        flock(lockFd, LOCK_UN)
-                        close(lockFd)
-                        Darwin.exit(1)
-                    }
-                    if !permitted {
+                    let wasPermitted = permittedMap[membership.id] ?? false
+                    let scopeKey = EngramScope.group(membership.id).key
+
+                    if permitted && (!wasPermitted || addedIds.contains(membership.id)) {
+                        do {
+                            try lattice.subscribe(scope: scopeKey)
+                            log("Subscribed group scope \(scopeKey) (\(membership.name))")
+                            DaemonStatus.writeSpoke(groupId: membership.id, name: membership.name,
+                                                    state: billing == "past_due" ? "past_due" : "connected",
+                                                    detail: billing == "past_due"
+                                                        ? "Subscription past due — sync continues during the grace period"
+                                                        : nil)
+                        } catch {
+                            log("Failed to subscribe group scope \(scopeKey): \(error)")
+                        }
+                    } else if !permitted && wasPermitted {
+                        try? lattice.unsubscribe(scope: scopeKey)
+                        log("Unsubscribed group scope \(scopeKey) (billing \(billing ?? "inactive"))")
+                        DaemonStatus.writeSpoke(groupId: membership.id, name: membership.name,
+                                                state: "payment_required",
+                                                detail: "Team sync paused — subscription \(billing ?? "inactive")")
+                    } else if !permitted {
                         DaemonStatus.writeSpoke(groupId: membership.id, name: membership.name,
                                                 state: "payment_required",
                                                 detail: "Team sync paused — subscription \(billing ?? "inactive")")
                     }
+                    permittedMap[membership.id] = permitted
                 }
-
-                let current = Set(snapshot.groups.map(\.id))
-                if current != knownGroupIds {
-                    let added = current.subtracting(knownGroupIds).count
-                    let removed = knownGroupIds.subtracting(current).count
-                    log("Groups changed (+\(added)/-\(removed)) — restarting to rebuild IPC targets")
-                    DaemonStatus.write(state: "restarting", detail: "group membership changed")
-                    flock(lockFd, LOCK_UN)
-                    close(lockFd)
-                    // Non-zero: launchd's KeepAlive(SuccessfulExit:false)
-                    // restarts us; a clean exit would NOT come back.
-                    Darwin.exit(1)
-                }
+                knownGroupIds = currentIds
             } catch GroupDirectorySync.FetchError.unauthorized {
                 log("Groups: poll unauthorized — leaving membership set unchanged")
             } catch {

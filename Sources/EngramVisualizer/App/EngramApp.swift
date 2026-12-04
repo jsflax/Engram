@@ -82,13 +82,14 @@ struct EngramApp: App {
         let dbPath = PerformanceLaunch.databasePath
         self.dbPath = dbPath
 
-        // Local DB — full schema. The sync daemon handles IPC relay separately.
-        let localConfig = Lattice.Configuration(
+        // Unified / local DB — full schema with 8,192-row bounded header-only AuditLog ring.
+        let localConfig = EngramUnifiedStore.configuration(
             fileURL: URL(fileURLWithPath: dbPath),
             migration: engramMigrations
         )
         let local = try! Lattice(
-            Memory.self, Edge.self, Checkpoint.self, VisualizerConfig.self, SyncConfig.self, HookState.self,
+            Memory.self, Edge.self, Checkpoint.self, VisualizerConfig.self,
+            SyncConfig.self, HookState.self, GroupProjectMap.self,
             configuration: localConfig
         )
         // Sealed-query failures (lattice 1.4.1): a query that fails under
