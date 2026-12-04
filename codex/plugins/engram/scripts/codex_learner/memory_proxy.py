@@ -796,9 +796,10 @@ def durable_execution(config, cleanup, *, diagnostic=None):
     if any(type(config[name]) is not int or not 0 <= config[name] <= settings[name]
            for name in ("max_tool_calls", "max_writes")):
         raise ProxyError("Durable execution budgets changed")
+    expected_provenance = ("antigravity-session:" if manifest.get("host") == "antigravity" else "codex-session:") + manifest["session_id"]
     if (journal.encode(config["transport"]) != journal.encode(context.transport)
             or config["audit_path"] != str(paths.run_dir / "mcp-audit.jsonl")
-            or config["provenance"] != "codex-session:" + manifest["session_id"]
+            or config["provenance"] != expected_provenance
             or config.get("allowed_tools") != allowed):
         raise ProxyError("Durable execution policy changed")
     if mode == PLANNING_MODE:

@@ -127,9 +127,10 @@ def manifest_policy(manifest):
     configuration = J._json(J._unseal(manifest['inputs']['backend_config']))
     allowed = memory_config.allowed_tools(configuration['memory'], READ_TOOLS | WRITE_TOOLS)
     _require(reviewed or 'recall' in allowed, 'recall_not_permitted')
+    prefix = "antigravity-session:" if manifest.get('host') == 'antigravity' else 'codex-session:'
     return dict(max_tool_calls=policy['max_tool_calls'], max_writes=policy['max_writes'],
                 privacy_policy=policy.get('privacy'),
-                provenance='codex-session:' + manifest['session_id'], allowed_tools=allowed)
+                provenance=prefix + manifest['session_id'], allowed_tools=allowed)
 
 
 def _inputs(run_dir):

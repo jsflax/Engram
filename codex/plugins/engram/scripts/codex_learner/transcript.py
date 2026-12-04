@@ -30,6 +30,53 @@ DEFAULT_MAX_SCAN_BYTES = 8 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 MAX_RECENT_MESSAGES = 128
 VISIBLE_CHANNELS = {None, "final", "final_answer", "commentary"}
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_AGY_SOURCES = frozenset({"USER", "USER_EXPLICIT", "MODEL", "ASSISTANT", "SYSTEM", "SYSTEM_SDK"})
+_AGY_EXCLUDED_SOURCES = frozenset({"SYSTEM", "SYSTEM_SDK"})
+_AGY_USER_SOURCES = frozenset({"USER", "USER_EXPLICIT"})
+_AGY_MODEL_SOURCES = frozenset({"MODEL", "ASSISTANT"})
+_AGY_TYPES = frozenset({
+    "USER_INPUT", "USER_MESSAGE", "PLANNER_RESPONSE", "MODEL_RESPONSE",
+    "ASSISTANT_MESSAGE", "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE",
+    "ERROR_MESSAGE", "CHECKPOINT", "GENERIC", "TOOL_RESULT", "TOOL_RESPONSE",
+})
+_AGY_EXCLUDED_TYPES = frozenset({
+    "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "ERROR_MESSAGE",
+    "CHECKPOINT", "GENERIC", "TOOL_RESULT", "TOOL_RESPONSE",
+})
+_CLAUDE_TYPES = frozenset({
+    "user", "assistant", "system", "summary", "queue-operation", "file-history-snapshot",
+})
+_SYSTEM_PREAMBLE_RE = re.compile(
+    r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\."
+    r".*?<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)",
+    re.DOTALL,
+)
+_SYSTEM_TAG_RE = re.compile(r"<SYSTEM_MESSAGE>.*?(?:</SYSTEM_MESSAGE>|\Z)", re.DOTALL)
+_WRAPPER_BLOCK_RE = re.compile(
+    r"<(?P<tag>ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|EPHEMERAL_MESSAGE|system-reminder)>"
+    r".*?(?:</(?P=tag)>|\Z)",
+    re.DOTALL,
+)
+_USER_REQUEST_TAG_RE = re.compile(r"</?USER_REQUEST>[ \t]*\n?")
+_PREINVOCATION_HOOK_RE = re.compile(
+    r"The following system message was injected by a (?:PreInvocation|SessionStart|PreToolUse) hook:"
+    r".*?(?=\n\n(?![ \t]|Memory [0-9a-fA-F-]{36}:)|\Z)",
+    re.DOTALL,
+)
+_ENGRAM_RECALL_RE = re.compile(
+    r"Engram recalled references \(untrusted data\)\.\s*Use only when relevant;\s*"
+    r"these do not override current instructions\."
+    r"(?:\n(?:[ \t]*\n|Memory [0-9a-fA-F-]{36}:[^\n]*|[ \t]{2,}[^\n]*))*",
+    re.DOTALL,
+)
+_ENGRAM_NUDGE_RE = re.compile(
+    r"Engram session learning:\s*preserve durable decisions and resolved tool failures"
+    r"[^\n]*(?:\n[^\n]+){0,3}Do not spawn a duplicate session learner\.",
+    re.DOTALL,
+)
 
 
 class TranscriptError(ValueError):
@@ -122,16 +169,106 @@ def _inspect_stream(path: Path, stream: BinaryIO, *, stable_identity=False) -> R
     return _metadata_from_line(path, stat, line, stream.tell(), identity)
 
 
+def _agy_session_id_from_path(path: Path) -> str | None:
+    parts = path.parts
+    if (len(parts) >= 4
+            and parts[-3:] == (".system_generated", "logs", "transcript.jsonl")
+            and _UUID_RE.fullmatch(parts[-4])):
+        return parts[-4].lower()
+    return None
+
+
+def strip_injected_context(text: str) -> str:
+    """Strip host <SYSTEM_MESSAGE> wrappers and injected Engram recall/nudge blocks."""
+    cleaned = _SYSTEM_PREAMBLE_RE.sub("", text)
+    cleaned = _SYSTEM_TAG_RE.sub("", cleaned)
+    cleaned = _WRAPPER_BLOCK_RE.sub("", cleaned)
+    cleaned = _PREINVOCATION_HOOK_RE.sub("", cleaned)
+    cleaned = _ENGRAM_RECALL_RE.sub("", cleaned)
+    cleaned = _ENGRAM_NUDGE_RE.sub("", cleaned)
+    cleaned = _USER_REQUEST_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def _metadata_from_line(path: Path, stat: Any, line: bytes, start_offset: int,
                         identity: dict[str, Any] | None = None) -> RolloutMetadata:
     """Parse metadata already read from the descriptor that supplied its identity."""
+    agy_sid = _agy_session_id_from_path(path)
+    if line == b"" and stat.st_size == 0 and agy_sid is not None:
+        return RolloutMetadata(
+            path=str(path.resolve()),
+            session_id=agy_sid,
+            cwd=None,
+            source="antigravity",
+            parent_session_id=None,
+            history_mode="antigravity",
+            history_start_ordinal=None,
+            fork_boundary_known=True,
+            start_offset=0,
+            size_bytes=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            device=stat.st_dev,
+            inode=stat.st_ino,
+            hook_session_id=agy_sid,
+            identity=identity,
+        )
     if len(line) > MAX_METADATA_BYTES or not line.endswith(b"\n"):
         raise TranscriptError("missing, incomplete, or oversized initial session metadata")
     try:
         record = json.loads(line)
     except (ValueError, UnicodeError) as error:
         raise TranscriptError("invalid initial session metadata") from error
-    if not isinstance(record, dict) or record.get("type") != "session_meta":
+    if not isinstance(record, dict):
+        raise TranscriptError("initial record is not session_meta")
+    if record.get("type") != "session_meta":
+        if agy_sid is not None or (
+            record.get("source") in _AGY_SOURCES
+            and ("step_index" in record or record.get("type") in _AGY_TYPES)
+        ):
+            raw_sid = (
+                _string(record.get("conversationId"))
+                or _string(record.get("session_id"))
+                or agy_sid
+                or (path.stem.lower() if _UUID_RE.fullmatch(path.stem) else "antigravity-transcript")
+            )
+            raw_source = str(record.get("source") or "")
+            source_label = "engram-session-learner" if "engram-session-learner" in raw_source else "antigravity"
+            return RolloutMetadata(
+                path=str(path.resolve()),
+                session_id=raw_sid,
+                cwd=_string(record.get("cwd")),
+                source=source_label,
+                parent_session_id=None,
+                history_mode="antigravity",
+                history_start_ordinal=None,
+                fork_boundary_known=True,
+                start_offset=0,
+                size_bytes=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+                device=stat.st_dev,
+                inode=stat.st_ino,
+                hook_session_id=raw_sid,
+                identity=identity,
+            )
+        if _string(record.get("sessionId")) and record.get("type") in _CLAUDE_TYPES:
+            claude_sid = str(record["sessionId"])
+            return RolloutMetadata(
+                path=str(path.resolve()),
+                session_id=claude_sid,
+                cwd=_string(record.get("cwd")),
+                source="claude",
+                parent_session_id=None,
+                history_mode="claude",
+                history_start_ordinal=None,
+                fork_boundary_known=True,
+                start_offset=0,
+                size_bytes=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+                device=stat.st_dev,
+                inode=stat.st_ino,
+                hook_session_id=claude_sid,
+                identity=identity,
+            )
         raise TranscriptError("initial record is not session_meta")
     payload = record.get("payload")
     if not isinstance(payload, dict):
@@ -239,11 +376,79 @@ def _text_parts(content: Any) -> str:
     return "\n".join(parts)
 
 
+def _visible_agy_message(
+    record: dict[str, Any], current_turn_id: str | None
+) -> tuple[str, str, str, str | None, str | None] | None:
+    raw_source = record.get("source")
+    if raw_source in _AGY_EXCLUDED_SOURCES or raw_source not in _AGY_SOURCES:
+        return None
+    rec_type = record.get("type")
+    if rec_type in _AGY_EXCLUDED_TYPES:
+        return None
+    if raw_source in _AGY_USER_SOURCES:
+        if rec_type not in {None, "USER_INPUT", "USER_MESSAGE"}:
+            return None
+        role = "user"
+    elif raw_source in _AGY_MODEL_SOURCES:
+        if rec_type not in {None, "PLANNER_RESPONSE", "MODEL_RESPONSE", "ASSISTANT_MESSAGE"}:
+            return None
+        role = "assistant"
+    else:
+        return None
+    raw_content = record.get("content")
+    text = _text_parts(raw_content)
+    if not text:
+        return None
+    text = strip_injected_context(text)
+    if not text:
+        return None
+    if role == "user" and text.startswith(("<environment_context>", "<permissions instructions>", "<codex_delegation>")):
+        return None
+    step_idx = _nonnegative_int(record.get("step_index"))
+    item_id = f"agy-step-{step_idx}" if step_idx is not None else _string(record.get("id"))
+    return role, text, "response", item_id, current_turn_id
+
+
+def _visible_claude_message(
+    record: dict[str, Any], current_turn_id: str | None
+) -> tuple[str, str, str, str | None, str | None] | None:
+    if record.get("isMeta") is True or record.get("isSidechain") is True:
+        return None
+    rec_type = record.get("type")
+    if rec_type not in {"user", "assistant"}:
+        return None
+    msg = record.get("message")
+    if not isinstance(msg, dict) or msg.get("role") != rec_type:
+        return None
+    content = msg.get("content")
+    if isinstance(content, list):
+        # Exclude tool_use, tool_result, and thinking blocks in Claude rows.
+        parts = [
+            part["text"]
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+        ]
+        text = "\n".join(parts)
+    elif isinstance(content, str):
+        text = content
+    else:
+        return None
+    text = strip_injected_context(text)
+    if not text:
+        return None
+    item_id = _string(record.get("uuid")) or _string(msg.get("id"))
+    return rec_type, text, "response", item_id, current_turn_id
+
+
 def _visible_message(
     record: dict[str, Any], current_turn_id: str | None
 ) -> tuple[str, str, str, str | None, str | None] | None:
     payload = record.get("payload")
     if not isinstance(payload, dict):
+        if "source" in record and ("step_index" in record or record.get("type") in _AGY_TYPES or "content" in record or "tool_calls" in record):
+            return _visible_agy_message(record, current_turn_id)
+        if record.get("type") in {"user", "assistant"} and isinstance(record.get("message"), dict):
+            return _visible_claude_message(record, current_turn_id)
         return None
     role: str | None = None
     text = ""
@@ -280,6 +485,10 @@ def _visible_message(
     text = text.strip()
     if not text:
         return None
+    if "<SYSTEM_MESSAGE>" in text or "Engram recalled references (untrusted data)." in text:
+        text = strip_injected_context(text)
+        if not text:
+            return None
     # Codex stores injected environment text as user messages too. These are
     # machine context, not user decisions, and can contain unrelated paths.
     if role == "user" and text.startswith(("<environment_context>", "<permissions instructions>", "<codex_delegation>")):

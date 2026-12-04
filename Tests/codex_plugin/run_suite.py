@@ -14,7 +14,7 @@ from suite_support import PLUGIN_ROOT, TEST_ROOT
 
 
 MODULES = (
-    "test_spawn_admission", "test_resource_admission", "test_frontier", "test_router", "test_host", "test_receipts",
+    "test_spawn_admission", "test_resource_admission", "test_frontier", "test_router", "test_agy_session_learner", "test_host", "test_receipts",
     "test_budget_guidance", "test_lock_inheritance", "test_hook_parity", "test_advice_cleanup",
     "test_hook_status", "test_hook_status_legacy", "test_hook_status_residual", "test_bootstrap", "test_entry_integration",
     "test_memory_policy",
@@ -39,7 +39,7 @@ MODULES = (
     'test_residual_publication_contract',
     'test_learner_residual',
 )
-FSYNC_MODULES = {"test_host", "test_migration", "test_execution_context", "test_parser_context",
+FSYNC_MODULES = {"test_host", "test_agy_session_learner", "test_migration", "test_execution_context", "test_parser_context",
                  "test_publication_coordinator", "test_settlement", "test_runner_publication", "test_zero_intent_retry", "test_runner_reconnect", "test_runner_planning", "test_plan_publication",
                  "test_legacy_acceptance", "test_legacy_expired_update", "test_legacy_completed_remember", "test_residual_context_acceptance", "test_residual_runtime_compatibility", "test_learner_residual",
                  "test_residual_driver", "test_residual_independent", "test_residual_crashes", "test_reviewed_accounting"}
