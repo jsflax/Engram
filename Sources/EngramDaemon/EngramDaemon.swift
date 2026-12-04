@@ -386,11 +386,14 @@ struct EngramDaemon: AsyncParsableCommand {
             }
         }
 
-        // 8. Dynamic membership poll — subscribes new groups, unsubscribes billing-paused
+        // 8. Dynamic membership poll — subscribes new groups (and deferred personal
+        //    scope if booted offline with selfUserId == nil), unsubscribes billing-paused
         //    groups, and evicts departed groups IN PLACE over Sync v2 (zero process restart).
         startMembershipPoll(claudeDir: claudeDir,
                             credentials: credentials,
                             unifiedRef: unifiedRef,
+                            personalSyncEnabled: personalSyncEnabled,
+                            subscribedPersonalUserId: personalSyncEnabled ? selfUserId : nil,
                             knownGroupIds: Set(memberships.map(\.id)),
                             startupPermitted: startupPermitted)
 
@@ -742,12 +745,15 @@ private func startMembershipPoll(
     claudeDir: String,
     credentials: SyncCredentials,
     unifiedRef: LatticeThreadSafeReference,
+    personalSyncEnabled: Bool,
+    subscribedPersonalUserId initialPersonalUserId: UUID?,
     knownGroupIds initialGroupIds: Set<UUID>,
     startupPermitted initialPermitted: [UUID: Bool]
 ) {
     Task.detached {
         var knownGroupIds = initialGroupIds
         var permittedMap = initialPermitted
+        var subscribedPersonalUserId = initialPersonalUserId
 
         while true {
             var slept = 0
@@ -765,6 +771,22 @@ private func startMembershipPoll(
                     endpoint: credentials.endpoint, token: credentials.token)
                 try? GroupDirectorySync.write(snapshot, claudeDir: claudeDir)
                 guard let lattice = unifiedRef.resolve() else { continue }
+
+                // If the daemon booted offline with selfUserId == nil, subscribe the
+                // personal scope as soon as the authoritative directory resolves it.
+                if personalSyncEnabled,
+                   subscribedPersonalUserId == nil,
+                   let resolvedUserId = snapshot.selfUserId {
+                    let personalScopeKey = EngramScope.personal(resolvedUserId).key
+                    do {
+                        _ = try? EngramScopeManager.reconcileAllScopes(in: lattice, userId: resolvedUserId)
+                        try lattice.subscribe(scope: personalScopeKey)
+                        subscribedPersonalUserId = resolvedUserId
+                        log("Subscribed deferred personal scope \(personalScopeKey)")
+                    } catch {
+                        log("Failed to subscribe personal scope \(personalScopeKey): \(error)")
+                    }
+                }
 
                 let currentIds = Set(snapshot.groups.map(\.id))
                 let addedIds = currentIds.subtracting(knownGroupIds)
