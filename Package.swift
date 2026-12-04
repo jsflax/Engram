@@ -43,9 +43,10 @@ let package = Package(
     dependencies: [
         // Preserve the Codex client-capability decoding fix in the owned SDK.
         .package(url: "https://github.com/jsflax/swift-sdk.git", exact: "0.13.1"),
-        // Published protected legacy attachments and shared Linux notification listeners.
+        // Wave 0 baseline convergence: released Lattice 3.1.2 + LatticeCore 3.1.3
+        // (S12 read-only legacy column-subset ATTACH + shared Linux inotify + CAPI 1.2).
         .package(url: "https://github.com/jsflax/lattice.git", exact: "3.1.2"),
-        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "3.1.1"),
+        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "3.1.3"),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.3"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", from: "2.0.0"),
