@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jsflax/LatticeCore.git",
       "state" : {
-        "revision" : "f7a60886756a0da8bfdc9fe0a87d8b02fc2bacb5",
-        "version" : "4.0.3"
+        "revision" : "26ea9dbc5ccbd73ce7a14402eaad66f5b6f3ad28",
+        "version" : "4.0.4"
       }
     },
     {
