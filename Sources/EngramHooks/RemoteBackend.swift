@@ -13,9 +13,14 @@ import FoundationNetworking
 // short (advise sits on the prompt path); errors log and return nil.
 
 struct RemoteConfig {
+    static let runIdCap = 128
+
     let baseURL: URL
     let token: String
     let project: String?
+    let adviseTopic: String?
+    let adviseTopics: [String]?
+    let runId: String?
 
     /// Remote iff BOTH credentials are present (matches the .mcp.json
     /// injection gate — entry, env, and hooks stay in lockstep).
@@ -23,8 +28,38 @@ struct RemoteConfig {
         let env = ProcessInfo.processInfo.environment
         guard let raw = env["ENGRAM_URL"], let url = URL(string: raw),
               let token = env["ENGRAM_TOKEN"], !token.isEmpty else { return nil }
-        return RemoteConfig(baseURL: url, token: token, project: env["ENGRAM_PROJECT"])
+        return Self.parse(baseURL: url, token: token, env: env)
     }()
+
+    static func parse(baseURL: URL, token: String, env: [String: String]) -> RemoteConfig {
+        let rawTopic = env["ENGRAM_ADVISE_TOPIC"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let adviseTopic = (rawTopic?.isEmpty == false) ? rawTopic : nil
+        let parsedTopics = env["ENGRAM_ADVISE_TOPICS"]?
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let adviseTopics = (parsedTopics?.isEmpty == false) ? parsedTopics : nil
+        let rawRunId = env["ENGRAM_RUN_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let runId = (rawRunId?.isEmpty == false) ? String(rawRunId!.prefix(Self.runIdCap)) : nil
+        return RemoteConfig(
+            baseURL: baseURL,
+            token: token,
+            project: env["ENGRAM_PROJECT"],
+            adviseTopic: adviseTopic,
+            adviseTopics: adviseTopics,
+            runId: runId
+        )
+    }
+
+    func effectiveRunId(sessionId: String? = nil) -> String? {
+        if let runId, !runId.isEmpty {
+            return String(runId.prefix(Self.runIdCap))
+        }
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return String(sid.prefix(Self.runIdCap))
+        }
+        return nil
+    }
 }
 
 enum RemoteMemory {
@@ -32,12 +67,27 @@ enum RemoteMemory {
     /// POST /advise — returns the injection-ready "## Relevant memories"
     /// block (fenced/ranked/budgeted server-side), or nil.
     static func advise(_ config: RemoteConfig, prompt: String,
-                       project: String?, timeout: TimeInterval = 5) async -> String? {
-        struct Body: Encodable { let prompt: String; let project: String? }
+                       project: String?, sessionId: String? = nil,
+                       timeout: TimeInterval = 5) async -> String? {
+        struct Body: Encodable {
+            let prompt: String
+            let project: String?
+            let topic: String?
+            let topics: [String]?
+        }
         struct Reply: Decodable { let block: String? }
-        let reply: Reply? = await post(config, path: "/advise",
-                                       body: Body(prompt: prompt, project: project),
-                                       timeout: timeout)
+        let reply: Reply? = await post(
+            config,
+            path: "/advise",
+            body: Body(
+                prompt: prompt,
+                project: project,
+                topic: config.adviseTopic,
+                topics: config.adviseTopics
+            ),
+            runId: config.effectiveRunId(sessionId: sessionId),
+            timeout: timeout
+        )
         return reply?.block
     }
 
@@ -45,14 +95,21 @@ enum RemoteMemory {
     /// wrap it under their own section headers). Returns nil on "No
     /// memories found." so callers skip the section entirely.
     static func recallRendered(_ config: RemoteConfig, query: String,
-                               project: String?, timeout: TimeInterval = 5) async -> String? {
+                               project: String?, sessionId: String? = nil,
+                               timeout: TimeInterval = 5) async -> String? {
         var arguments: [String: Any] = ["query": query, "depth": 1, "limit": 5]
         if let project { arguments["project"] = project }
         let rpc: [String: Any] = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": ["name": "recall", "arguments": arguments],
         ]
-        guard let data = await postRaw(config, path: "/mcp", json: rpc, timeout: timeout),
+        guard let data = await postRaw(
+            config,
+            path: "/mcp",
+            json: rpc,
+            runId: config.effectiveRunId(sessionId: sessionId),
+            timeout: timeout
+        ),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = obj["result"] as? [String: Any],
               let content = result["content"] as? [[String: Any]],
@@ -71,34 +128,43 @@ enum RemoteMemory {
     /// agent's graph; returns per-candidate novelty. nil = endpoint
     /// unreachable (callers fail OPEN and spawn the learner).
     static func sampleGate(_ config: RemoteConfig, texts: [String],
+                           sessionId: String? = nil,
                            timeout: TimeInterval = 30) async -> [NoveltyVerdict]? {
         struct Body: Encodable { let texts: [String] }
         struct Reply: Decodable { let results: [NoveltyVerdict] }
-        let reply: Reply? = await post(config, path: "/sample-gate",
-                                       body: Body(texts: texts), timeout: timeout)
+        let reply: Reply? = await post(
+            config,
+            path: "/sample-gate",
+            body: Body(texts: texts),
+            runId: config.effectiveRunId(sessionId: sessionId),
+            timeout: timeout
+        )
         return reply?.results
     }
 
     // MARK: - Transport
 
     private static func post<B: Encodable, R: Decodable>(
-        _ config: RemoteConfig, path: String, body: B, timeout: TimeInterval
+        _ config: RemoteConfig, path: String, body: B,
+        runId: String? = nil, timeout: TimeInterval
     ) async -> R? {
         guard let payload = try? JSONEncoder().encode(body) else { return nil }
-        guard let data = await send(config, path: path, payload: payload, timeout: timeout) else {
+        guard let data = await send(config, path: path, payload: payload, runId: runId, timeout: timeout) else {
             return nil
         }
         return try? JSONDecoder().decode(R.self, from: data)
     }
 
     private static func postRaw(_ config: RemoteConfig, path: String,
-                                json: [String: Any], timeout: TimeInterval) async -> Data? {
+                                json: [String: Any], runId: String? = nil,
+                                timeout: TimeInterval) async -> Data? {
         guard let payload = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-        return await send(config, path: path, payload: payload, timeout: timeout)
+        return await send(config, path: path, payload: payload, runId: runId, timeout: timeout)
     }
 
     private static func send(_ config: RemoteConfig, path: String,
-                             payload: Data, timeout: TimeInterval) async -> Data? {
+                             payload: Data, runId: String? = nil,
+                             timeout: TimeInterval) async -> Data? {
         var request = URLRequest(url: config.baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.httpBody = payload
@@ -110,6 +176,9 @@ enum RemoteMemory {
         // Analytics attribution: the hook binary shares the agent's token, so
         // without this its ops are indistinguishable from the agent's own.
         request.setValue("memory-hooks", forHTTPHeaderField: "X-Engram-Client")
+        if let runId, !runId.isEmpty {
+            request.setValue(runId, forHTTPHeaderField: "X-Engram-Run-Id")
+        }
 
         // Continuation-based (not the async overloads): identical behavior
         // on Darwin and corelibs-foundation.
@@ -143,18 +212,22 @@ extension RemoteConfig {
     /// The `X-Engram-Client: session-learner` header is the analytics
     /// attribution: learner ops become distinguishable rows in `memory_ops`,
     /// so "did the learner run?" is a dashboard query, not a sandbox exec.
-    func writeLearnerMcpConfig() -> String? {
+    func writeLearnerMcpConfig(sessionId: String? = nil) -> String? {
         let dir = NSHomeDirectory() + "/.claude"
         let path = dir + "/learner-mcp.json"
+        var headers: [String: Any] = [
+            "Authorization": "Bearer \(token)",
+            "X-Engram-Client": "session-learner",
+        ]
+        if let rid = effectiveRunId(sessionId: sessionId) {
+            headers["X-Engram-Run-Id"] = rid
+        }
         let config: [String: Any] = [
             "mcpServers": [
                 "engram": [
                     "type": "http",
                     "url": baseURL.appendingPathComponent("mcp").absoluteString,
-                    "headers": [
-                        "Authorization": "Bearer \(token)",
-                        "X-Engram-Client": "session-learner",
-                    ],
+                    "headers": headers,
                 ]
             ]
         ]
@@ -168,8 +241,8 @@ extension RemoteConfig {
 
     /// CLI flags for a learner spawn: explicit MCP config when it can be
     /// written, empty (fall back to cwd discovery) when it can't.
-    var learnerMcpArgs: String {
-        guard let path = writeLearnerMcpConfig() else { return "" }
+    func learnerMcpArgs(sessionId: String? = nil) -> String {
+        guard let path = writeLearnerMcpConfig(sessionId: sessionId) else { return "" }
         return "--mcp-config '\(path)' --strict-mcp-config"
     }
 }

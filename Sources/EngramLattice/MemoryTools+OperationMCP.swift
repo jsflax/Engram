@@ -27,6 +27,7 @@ extension MemoryTools {
         let remember = operationObjectSchema([
             "content": string, "topic": string, "project": string, "source": string,
             "importance": integer, "isPrivate": boolean, "parentId": uuid, "expiresInDays": integer,
+            "skipAutoConnect": boolean,
         ], required: ["content", "isPrivate"])
         let update = operationObjectSchema([
             "id": uuid, "content": string, "append": string, "prepend": string,
@@ -182,7 +183,7 @@ extension MemoryTools {
         let allowed: Set<String>, required: Set<String>
         switch kind {
         case "remember":
-            allowed = ["content", "topic", "project", "source", "importance", "isPrivate", "parentId", "expiresInDays"]
+            allowed = ["content", "topic", "project", "source", "importance", "isPrivate", "parentId", "expiresInDays", "skipAutoConnect"]
             required = ["content", "isPrivate"]
         case "update":
             allowed = ["id", "content", "append", "prepend", "find", "replace", "topic", "project", "source", "importance", "expiresInDays", "isPrivate", "undelete"]

@@ -40,6 +40,7 @@ extension MemoryTools: MemoryService {
             "limit": .int(request.limit),
         ]
         if let project = request.project { args["project"] = .string(project) }
+        if let topic = request.topic, !topic.isEmpty { args["topic"] = .string(topic) }
         let result = try await handleRecall(args, bumpAccessStats: bumpAccessStats)
         // Snapshot both captures together before returning across another
         // await; advice must never consult a later call's actor state.
@@ -66,8 +67,42 @@ extension MemoryTools: MemoryService {
         // analytics loop is the tuner (plan §advise).
         let words = MemoryTools.extractContentWords(from: request.prompt)
         let query = words.isEmpty ? request.prompt : words.joined(separator: " ")
+        var seenTopics = Set<String>()
+        let cleanedTopics = (request.topics ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seenTopics.insert($0).inserted }
+        if !cleanedTopics.isEmpty {
+            var mergedHits: [RecallHit] = []
+            var mergedText = ""
+            var mergedRows: [RecallRowBoundary] = []
+            var resolvedMode: RecallMode = .vector
+            for t in cleanedTopics {
+                let cap = try await recallWithRows(RecallRequest(
+                    query: query, project: request.project, topic: t, depth: 0, limit: 5), bumpAccessStats: false)
+                resolvedMode = cap.result.mode
+                guard !cap.result.hits.isEmpty, cap.result.renderedText != "No memories found." else { continue }
+                let baseOffset: Int
+                if mergedText.isEmpty {
+                    baseOffset = 0
+                    mergedText = cap.result.renderedText
+                } else {
+                    baseOffset = mergedText.count + 2
+                    mergedText += "\n\n" + cap.result.renderedText
+                }
+                mergedHits.append(contentsOf: cap.result.hits)
+                mergedRows.append(contentsOf: cap.rows.map {
+                    RecallRowBoundary(id: $0.id, markerEnd: baseOffset + $0.markerEnd)
+                })
+            }
+            let combined = RecallResult(
+                hits: mergedHits,
+                mode: resolvedMode,
+                renderedText: mergedText.isEmpty ? "No memories found." : mergedText
+            )
+            return Self.boundedAdvice(combined, rows: mergedRows, query: query, budget: request.budget)
+        }
         let captured = try await recallWithRows(RecallRequest(
-            query: query, project: request.project, depth: 1, limit: 5), bumpAccessStats: false)
+            query: query, project: request.project, topic: request.topic, depth: 0, limit: 5), bumpAccessStats: false)
         return Self.boundedAdvice(captured.result, rows: captured.rows,
                                   query: query, budget: request.budget)
     }
@@ -137,6 +172,7 @@ extension MemoryTools: MemoryService {
         if let importance = request.importance { args["importance"] = .int(importance) }
         if let parent = request.parentId { args["parent_id"] = .string(parent.uuidString) }
         if let days = request.expiresInDays { args["expires_in_days"] = .int(days) }
+        if request.skipAutoConnect { args["skip_auto_connect"] = .bool(true) }
         lastRememberedId = nil
         let result = try await handleRemember(args)
         guard let id = lastRememberedId else {

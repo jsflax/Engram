@@ -145,7 +145,7 @@ struct SampleGate: AsyncParsableCommand {
             gateLog("sample-gate(remote): no substantive excerpts, skipping learner")
             return
         }
-        guard let verdicts = await RemoteMemory.sampleGate(remote, texts: candidates) else {
+        guard let verdicts = await RemoteMemory.sampleGate(remote, texts: candidates, sessionId: sessionId) else {
             gateLog("sample-gate(remote): /sample-gate unreachable — failing open to spawn learner")
             gateLog("sample-gate(remote): learner \(try spawnLearner(excerptHint: nil))")
             return
@@ -178,7 +178,7 @@ struct SampleGate: AsyncParsableCommand {
             cwd: cwd,
             // Remote mode: explicit --mcp-config (cwd-independent wiring) that
             // also tags the learner's ops for analytics attribution.
-            extraClaudeArgs: RemoteConfig.active?.learnerMcpArgs ?? "",
+            extraClaudeArgs: RemoteConfig.active?.learnerMcpArgs(sessionId: sessionId) ?? "",
             learnerLogContext: LearnerLogContext(sessionId: sessionId, trigger: .stop)
         )
     }

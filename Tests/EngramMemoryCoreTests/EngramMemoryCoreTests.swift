@@ -113,6 +113,39 @@ struct RankingTests {
         #expect(RecallRanking.stalenessPenalty(accessCount: 0, daysSinceCreation: 30) == 1.2)
         #expect(RecallRanking.stalenessPenalty(accessCount: 1, daysSinceCreation: 30) == 1.0)
         #expect(RecallRanking.stalenessPenalty(accessCount: 0, daysSinceCreation: 7) == 1.0)
+        // Curated/pinned rows (importance > 0) are exempt from the 14-day decay penalty.
+        #expect(RecallRanking.stalenessPenalty(accessCount: 0, daysSinceCreation: 60, importance: 3) == 1.0)
+        #expect(RecallRanking.stalenessPenalty(accessCount: 0, daysSinceCreation: 60, importance: 1) == 1.0)
+        let curatedDist = RecallRanking.boostedDistance(
+            l2Distance: 1.0, scope: .sameProject, accessCount: 0,
+            importance: 3, daysSinceAccess: 60, daysSinceCreation: 60)
+        let unratedDist = RecallRanking.boostedDistance(
+            l2Distance: 1.0, scope: .sameProject, accessCount: 0,
+            importance: 0, daysSinceAccess: 60, daysSinceCreation: 60)
+        #expect(curatedDist < unratedDist)
+    }
+
+    @Test func serviceRequestNewFieldsRoundTrip() throws {
+        let recallReq = RecallRequest(query: "pci lock", project: "canary", topic: "workup-card", depth: 0, limit: 5)
+        let decodedRecall = try JSONDecoder().decode(RecallRequest.self, from: JSONEncoder().encode(recallReq))
+        #expect(decodedRecall.topic == "workup-card")
+        #expect(decodedRecall.depth == 0)
+
+        let adviseReq = AdviseRequest(
+            prompt: "Investigate EE-3012",
+            project: "canary",
+            topic: nil,
+            topics: ["workup-card", "debugging"],
+            budget: 4000
+        )
+        let decodedAdvise = try JSONDecoder().decode(AdviseRequest.self, from: JSONEncoder().encode(adviseReq))
+        #expect(decodedAdvise.topics == ["workup-card", "debugging"])
+        #expect(decodedAdvise.topic == nil)
+
+        let remReq = RememberRequest(content: "Card", topic: "workup-card", importance: 3, skipAutoConnect: true)
+        let decodedRem = try JSONDecoder().decode(RememberRequest.self, from: JSONEncoder().encode(remReq))
+        #expect(decodedRem.skipAutoConnect == true)
+        #expect(RememberRequest(content: "Default").skipAutoConnect == false)
     }
 
     @Test func boostedDistanceComposes() {

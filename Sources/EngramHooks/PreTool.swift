@@ -56,7 +56,7 @@ struct PreTool: AsyncParsableCommand {
                 currentSessionId = sid
                 if let remote = RemoteConfig.active {
                     if let result = await RemoteMemory.recallRendered(
-                        remote, query: query, project: remote.project ?? project) {
+                        remote, query: query, project: remote.project ?? project, sessionId: sid) {
                         logRecalledMemories(result, hook: "PreTool", sessionId: sid)
                         sections.append("## Project context\n\n\(result)")
                     } else {
