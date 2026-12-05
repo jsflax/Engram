@@ -108,6 +108,23 @@ public struct RememberRequest: Sendable, Codable {
         self.expiresInDays = expiresInDays
         self.skipAutoConnect = skipAutoConnect
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case content, topic, project, source, importance, isPrivate, parentId, expiresInDays, skipAutoConnect
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.content = try c.decode(String.self, forKey: .content)
+        self.topic = try c.decodeIfPresent(String.self, forKey: .topic)
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.importance = try c.decodeIfPresent(Int.self, forKey: .importance)
+        self.isPrivate = try c.decode(Bool.self, forKey: .isPrivate)
+        self.parentId = try c.decodeIfPresent(UUID.self, forKey: .parentId)
+        self.expiresInDays = try c.decodeIfPresent(Int.self, forKey: .expiresInDays)
+        self.skipAutoConnect = try c.decodeIfPresent(Bool.self, forKey: .skipAutoConnect) ?? false
+    }
 }
 
 public struct RememberResult: Sendable, Codable {
