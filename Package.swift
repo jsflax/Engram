@@ -44,7 +44,7 @@ let package = Package(
         // Preserve the Codex client-capability decoding fix in the owned SDK.
         .package(url: "https://github.com/jsflax/swift-sdk.git", exact: "0.13.1"),
         .package(url: "https://github.com/jsflax/lattice.git", from: "4.0.0"),
-        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "4.0.0"),
+        .package(url: "https://github.com/jsflax/LatticeCore.git", from: "4.0.2"),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.3"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", from: "2.0.0"),
