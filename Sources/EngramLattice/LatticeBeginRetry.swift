@@ -23,7 +23,7 @@ import Lattice
 ///
 /// `remember`, `update`, new-edge `connect`, `merge`, `organize` and
 /// `consolidate` share this implementation. `MemoryOperationLedger` retains
-/// its separate policy: a 6.25 s admission cap, 25/50 ms backoffs, and refusal
+/// its separate policy: a 4.5 s admission cap, 25/50 ms backoffs, and refusal
 /// before the first attempt when the configured timeout is unsupported.
 public enum LatticeBeginRetry {
 

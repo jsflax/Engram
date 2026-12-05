@@ -36,7 +36,7 @@ class NativeResidualHarnessTests(unittest.TestCase):
             for table, operation in (('Memory', 'UPDATE'), ('EngramOperationReceiptV1', 'DELETE')):
                 db.execute(f'''CREATE TRIGGER "_lattice_writer_v9_{table}_{operation}"
                     BEFORE {operation} ON "{table}"
-                    BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != 9
+                    BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != 10
                     THEN RAISE(ABORT,'Lattice writer storage epoch mismatch') END; END''')
             db.commit()
         return store, receipt

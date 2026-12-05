@@ -192,7 +192,11 @@ public struct MemoryOperationLedger {
         // configured above this bound cannot provide this interactive budget.
         guard timeout > 0, timeout <= 2_000 else { throw MemoryOperationError.storageUnavailable }
         let started = ProcessInfo.processInfo.systemUptime
-        let maximumElapsed = 6.25
+        // Two full 2 s busy waits fit (matching LatticeBeginRetry.defaultTotalCapSeconds),
+        // leaving headroom inside both the 6 s interactive busy-response budget and the
+        // 8 s locked-startup bound (2 s planner refresh + 4.1 s bootstrap) even when
+        // SQLite 3.51+ honors busy_timeout without overshooting.
+        let maximumElapsed = 4.5
         for attempt in 0..<3 {
             guard ProcessInfo.processInfo.systemUptime - started + Double(timeout) / 1_000 <= maximumElapsed else {
                 throw MemoryOperationError.storageUnavailable
@@ -375,7 +379,12 @@ private final class LedgerPreflightReader {
     func validateTable(_ table: String, columns: [String: String], uniqueColumns: [String]) throws {
         // Names come exclusively from the fixed schema above, never user data.
         let info = try rows("PRAGMA table_xinfo('\(table)')")
-        guard info.count == columns.count else { throw MemoryOperationError.storageUnavailable }
+        let hasScopeKey = info.contains { $0.count == 7 && $0[1] == "scopeKey" }
+        var expectedColumns = columns
+        if hasScopeKey {
+            expectedColumns["scopeKey"] = "TEXT"
+        }
+        guard info.count == expectedColumns.count else { throw MemoryOperationError.storageUnavailable }
         var seen: Set<String> = []
         for row in info {
             guard row.count == 7, let name = row[1], seen.insert(name).inserted,
@@ -383,12 +392,13 @@ private final class LedgerPreflightReader {
                   // with a SQL UUID default, not database::create_table's
                   // separate NOT NULL form. Validate the actual model schema;
                   // the data checks below still reject every NULL globalId.
-                  columns[name] == row[2], row[3] == (["id", "globalId"].contains(name) ? "0" : "1"),
+                  expectedColumns[name] == row[2], row[3] == (["id", "globalId"].contains(name) ? "0" : "1"),
                   row[5] == (name == "id" ? "1" : "0"), row[6] == "0" else {
                 throw MemoryOperationError.storageUnavailable
             }
         }
         let expectedName = "unique_\(table)_0"
+        let scopedUniqueColumns = ["scopeKey"] + uniqueColumns
         let indexes = try rows("PRAGMA index_list('\(table)')")
         var foundConstraint = false
         var foundGlobalID = false
@@ -402,7 +412,7 @@ private final class LedgerPreflightReader {
             guard fields.allSatisfy({ $0[3] == "0" && $0[4] == expectedCollation }) else {
                 throw MemoryOperationError.storageUnavailable
             }
-            if name == expectedName && names == uniqueColumns { foundConstraint = true }
+            if name == expectedName && (names == uniqueColumns || (hasScopeKey && names == scopedUniqueColumns)) { foundConstraint = true }
             else if names == ["globalId"] { foundGlobalID = true }
             else { throw MemoryOperationError.storageUnavailable }
         }
@@ -412,7 +422,7 @@ private final class LedgerPreflightReader {
             throw MemoryOperationError.storageUnavailable
         }
         // SQLite affinity alone does not reject a wrong dynamic storage type.
-        let badTypes = columns.filter { $0.key != "id" }.map { name, type in
+        let badTypes = expectedColumns.filter { $0.key != "id" }.map { name, type in
             "typeof(\(name)) != '\(type == "INTEGER" ? "integer" : "text")'"
         }.joined(separator: " OR ")
         guard try rows("SELECT 1 FROM \(table) WHERE \(badTypes) LIMIT 1").isEmpty else {

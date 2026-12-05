@@ -533,7 +533,7 @@ class PersistenceHarnessTests(unittest.TestCase):
                                      ("_lattice_replication_slots", "INSERT")):
                 db.execute(f'''CREATE TRIGGER "_lattice_writer_v9_{table}_{operation}"
                     BEFORE {operation} ON "{table}"
-                    BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != 9
+                    BEGIN SELECT CASE WHEN lattice_storage_writer_epoch() != 10
                     THEN RAISE(ABORT,'Lattice writer storage epoch mismatch') END; END''')
             cookie = db.execute("PRAGMA schema_version").fetchone()[0]
             db.execute("INSERT INTO _lattice_meta VALUES ('schema_fingerprint:fixture', ?)", (str(cookie),))
@@ -553,7 +553,7 @@ class PersistenceHarnessTests(unittest.TestCase):
                 self.assertEqual(list(db.iterdump()), before)
                 # The existing trigger still audits ordinary, non-disabled
                 # deletes. Roll back this probe before exercising setup.
-                db.create_function("lattice_storage_writer_epoch", 0, lambda: 9, deterministic=True)
+                db.create_function("lattice_storage_writer_epoch", 0, lambda: 10, deterministic=True)
                 db.create_function("sync_disabled", 0, lambda: 0)
                 db.execute("DELETE FROM EngramOperationStoreV1")
                 self.assertEqual(db.execute("SELECT operation FROM AuditLog ORDER BY id").fetchall(), [("INSERT",), ("DELETE",)])

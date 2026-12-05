@@ -42,70 +42,47 @@ struct ExposeCommand: AsyncParsableCommand {
             throw ValidationError("'\(groupId)' is not a valid group UUID")
         }
         let claudeDir = NSHomeDirectory() + "/.claude"
-        let dbPath = claudeDir + "/memory.sqlite"
-        guard FileManager.default.fileExists(atPath: dbPath) else {
-            throw ValidationError("No memory database at \(dbPath)")
+        let me = GroupDirectory.currentUserId()
+        let unifiedPath = SyncService.unifiedDbPath(claudeDir: claudeDir)
+        let legacyPath = claudeDir + "/memory.sqlite"
+        guard FileManager.default.fileExists(atPath: unifiedPath)
+                || FileManager.default.fileExists(atPath: legacyPath) else {
+            throw ValidationError("No memory database at \(unifiedPath) or \(legacyPath)")
         }
 
-        // Plain open (no IPC/WSS): the running daemon owns the relay and
-        // picks this write up through its SyncConfig observer.
-        let lattice = try Lattice(
-            Memory.self, Edge.self, Checkpoint.self,
-            HookState.self, SessionState.self, SyncConfig.self,
-            configuration: .init(fileURL: URL(fileURLWithPath: dbPath),
-                                 migration: engramMigrations))
+        // Open unified `memory-v2.sqlite` (copying forward from legacy stores if needed)
+        // with `localHistory: .boundedHeaderRing(maxRows: 8_192)` so the running daemon
+        // observes the SyncConfig + `scopeKey` move cleanly across processes.
+        let lattice = try SyncService.openUnifiedLattice(
+            claudeDir: claudeDir,
+            userId: me,
+            migrateLegacy: true
+        )
 
-        let existing = lattice.objects(SyncConfig.self)
-            .where { $0.project == project }.first
-        var groups = existing?.exposedGroups ?? []
+        let moved: Int
         if unshare {
-            groups.remove(gid.uuidString)
+            moved = try EngramScopeManager.unexposeProject(
+                project,
+                from: gid,
+                userId: me,
+                retractExisting: false,
+                in: lattice
+            )
         } else {
-            groups.insert(gid.uuidString)
-        }
-
-        if let existing {
-            existing.exposedGroups = groups
-            existing.updatedAt = Date()
-        } else {
-            try lattice.add(SyncConfig(project: project, policy: .local,
-                                       exposedTeams: groups))
-        }
-
-        // Attribute the project's rows so they can cross the spoke→hub
-        // firewall (which admits only authored-by-me) and render with a
-        // name rather than [by:unknown] for teammates. The daemon's
-        // start-up sweep is the recurring backstop; doing it here means the
-        // very first share is attributed too.
-        if !unshare, let me = GroupDirectory.currentUserId() {
-            var stamped = 0
-            for memory in lattice.objects(Memory.self)
-                .where({ $0.project == project && $0.authorUserId == nil })
-                .snapshot() {
-                memory.authorUserId = me
-                stamped += 1
-            }
-            if stamped > 0 { print("Attributed \(stamped) previously-unattributed memories to you.") }
-
-            // decision 13: record the local→group project mapping in the
-            // spoke so every member's recall/boost resolves this project
-            // canonically. Headless parity with the visualizer toggle.
-            let spokePath = NSHomeDirectory()
-                + "/.claude/sync/group-\(gid.uuidString).sqlite"
-            if GroupProjectMapWriter.upsert(spokePath: spokePath, me: me,
-                                            localProject: project) {
-                print("Recorded project mapping '\(project)' in the group spoke.")
-            } else {
-                print("Spoke not created yet — the daemon will record the project mapping when it opens the spoke.")
-            }
+            moved = try EngramScopeManager.exposeProject(
+                project,
+                to: gid,
+                userId: me,
+                in: lattice
+            )
         }
 
         let action = unshare ? "No longer sharing" : "Sharing"
         print("\(action) '\(project)' with group \(gid.uuidString).")
         if !unshare {
-            print("The daemon will relay matching memories on its group channel.")
+            print("Moved \(moved) memory row(s) into scope \(EngramScope.group(gid).key) and recorded project mapping.")
         } else {
-            print("Memories already shared remain with the group.")
+            print("Memories already shared remain in scope \(EngramScope.group(gid).key) (moved: \(moved)).")
         }
     }
 }

@@ -103,7 +103,7 @@ def seed_preserved_row(store, expected, receipt):
     with contextlib.closing(sqlite3.connect(store)) as db:
         db.create_function('sync_disabled', 0, lambda: 1)
         # Simulate a current storage writer only for this disposable historical fixture setup.
-        db.create_function('lattice_storage_writer_epoch', 0, lambda: 9, deterministic=True)
+        db.create_function('lattice_storage_writer_epoch', 0, lambda: 10, deterministic=True)
         db.execute('BEGIN IMMEDIATE')
         try:
             require(db.execute('SELECT COUNT(*) FROM Memory').fetchone() == (1,), 'bootstrap_row_count')

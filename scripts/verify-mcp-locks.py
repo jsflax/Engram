@@ -293,7 +293,7 @@ def initialized_store_snapshot(db):
 def register_fixture_storage_writer(connection):
     # Simulate the current writer only while constructing disposable fixtures.
     # This is Core's fixed storage capability, not a value inferred from a file.
-    connection.create_function("lattice_storage_writer_epoch", 0, lambda: 9, deterministic=True)
+    connection.create_function("lattice_storage_writer_epoch", 0, lambda: 10, deterministic=True)
 
 
 def remove_fixture_store_identity(db):

@@ -57,7 +57,14 @@ public enum AgentMemoryStore {
     public static func configuration(fileURL: URL) -> Lattice.Configuration {
         // A relay or transfer verifier may be the graph's first opener. Keep
         // every opener bounded so a competing writer cannot stall UI/dispatch.
-        var configuration = Lattice.Configuration(fileURL: fileURL, migration: AgentMemorySchema.migrations, busyTimeoutMs: 2_000)
+        // Preserve `.fullAuditLog` because AgentMemoryStore participates in
+        // Sync v1 AuditLog wire transfers (`AgentMemoryTransferTests` / Orbital).
+        var configuration = Lattice.Configuration(
+            fileURL: fileURL,
+            migration: AgentMemorySchema.migrations,
+            busyTimeoutMs: 2_000,
+            localHistory: .fullAuditLog
+        )
         var filter = Lattice.SyncFilter()
         for model in schema where model.entityName != AgentMemoryWriterFence.entityName { filter.include(model) }
         configuration.syncFilter = filter

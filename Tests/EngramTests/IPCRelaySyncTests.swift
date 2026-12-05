@@ -20,9 +20,14 @@ import os
 struct IPCRelaySyncTests {
 
     /// Create an observer config from an IPC config by stripping ipcTargets.
-    /// Opens a plain DB connection (no new IPC endpoints) to the same file.
+    /// Opens a plain DB connection (no new IPC endpoints) to the same file
+    /// while preserving the IPC store's localHistory mode so the observer
+    /// does not downgrade AuditLog triggers to header-only.
     private func observerConfig(from config: Lattice.Configuration) -> Lattice.Configuration {
         var c = config
+        if !config.localHistoryWasCustomized && (config.wssEndpoint != nil || !(config.ipcTargets ?? []).isEmpty) {
+            c.localHistory = .fullAuditLog
+        }
         c.ipcTargets = nil
         return c
     }
@@ -923,7 +928,7 @@ struct IPCRelaySyncTests {
         try? Lattice.delete(for: .init(fileURL: syncedURL))
 
         // Recreate local WITHOUT IPC first (to compact like production)
-        var compactConfig = Lattice.Configuration(fileURL: localURL)
+        let compactConfig = Lattice.Configuration(fileURL: localURL, localHistory: .fullAuditLog)
         let compactLocal = try Lattice(Memory.self, Edge.self, SyncConfig.self, configuration: compactConfig)
 
         // Match production: compactBeforeSync() runs before connectSync()

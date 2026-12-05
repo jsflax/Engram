@@ -27,7 +27,8 @@ private func makeHub(_ claudeDir: String) throws -> Lattice {
     try Lattice(Memory.self, Edge.self, Checkpoint.self, HookState.self,
                 SessionState.self, SyncConfig.self,
                 configuration: .init(fileURL: URL(fileURLWithPath: claudeDir + "/memory.sqlite"),
-                                     migration: engramMigrations))
+                                     migration: engramMigrations,
+                                     localHistory: .fullAuditLog))
 }
 
 private func waitUntil(_ timeout: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {

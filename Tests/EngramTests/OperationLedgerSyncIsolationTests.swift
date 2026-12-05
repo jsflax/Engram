@@ -155,7 +155,7 @@ struct OperationLedgerSyncIsolationTests {
         try MemoryOperationLedger.preflightLocalStore(at: sourceURL)
         try MemoryOperationLedger.preflightLocalStore(at: targetURL)
         let source = try Lattice(for: fixtureModels,
-                                 configuration: .init(fileURL: sourceURL, busyTimeoutMs: 100))
+                                 configuration: .init(fileURL: sourceURL, busyTimeoutMs: 100, localHistory: .fullAuditLog))
         let groupID = UUID(), authorID = UUID()
         try source.add(SyncConfig(project: "shared", policy: .sync,
                                   exposedTeams: [groupID.uuidString]))
@@ -163,14 +163,14 @@ struct OperationLedgerSyncIsolationTests {
         let channel = "ledger-\(UUID().uuidString.prefix(8))"
         #expect(try !acknowledgedBarrier(firstBarrier, at: sourceURL, channel: channel),
                 "A local barrier without a registered channel must not count as acknowledged")
-        var sourceConfig = Lattice.Configuration(fileURL: sourceURL, busyTimeoutMs: 100)
+        var sourceConfig = Lattice.Configuration(fileURL: sourceURL, busyTimeoutMs: 100, localHistory: .fullAuditLog)
         sourceConfig.ipcTargets = [.init(
             channel: channel,
             syncFilter: route.filter(from: source, groupID: groupID, authorID: authorID),
             socketPath: socket, narrowingEmitsRemovals: false)]
         try MemoryOperationLedger.preflightLocalStore(at: sourceURL)
         let sourceRelay = try Lattice(for: fixtureModels, configuration: sourceConfig)
-        var targetConfig = Lattice.Configuration(fileURL: targetURL, busyTimeoutMs: 100)
+        var targetConfig = Lattice.Configuration(fileURL: targetURL, busyTimeoutMs: 100, localHistory: .fullAuditLog)
         targetConfig.ipcTargets = [.init(
             channel: channel, syncFilter: SyncService.buildPersonalRelaySyncFilter(),
             socketPath: socket, narrowingEmitsRemovals: false)]

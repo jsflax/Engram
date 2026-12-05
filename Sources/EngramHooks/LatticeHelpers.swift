@@ -67,11 +67,12 @@ func openLattice(sessionId: String? = nil) -> Lattice? {
 
     configureLatticeLogging(sessionId: sessionId)
 
-    return try? Lattice(
-        Memory.self, Edge.self, Checkpoint.self, HookState.self, SessionState.self,
-        configuration: .init(fileURL: URL(fileURLWithPath: dbPath), migration: engramMigrations,
-                             busyTimeoutMs: hookBusyTimeoutMs)
+    let config = EngramUnifiedStore.configuration(
+        fileURL: URL(fileURLWithPath: dbPath),
+        migration: engramMigrations,
+        busyTimeoutMs: hookBusyTimeoutMs
     )
+    return try? Lattice(for: EngramUnifiedStore.schema, configuration: config)
 }
 
 /// Initialize MemoryTools (Lattice + embedding model).
@@ -128,52 +129,59 @@ func initMemoryTools(sessionId: String? = nil,
     // this open is pure cost — and against a daemon mid-catch-up it is the
     // cost that wedges the hook. The hub handle is already open; one
     // indexed read decides.
-    var syncedRef: LatticeThreadSafeReference?
-    let claudeDir = (defaultDbPath as NSString).deletingLastPathComponent
-    let syncedDbPath = SyncService.syncedDbPath(claudeDir: claudeDir)
-    if attachSecondary, FileManager.default.fileExists(atPath: syncedDbPath) {
-        let syncPolicyInPlay = lattice.objects(SyncConfig.self)
-            .where { $0.policy == .sync }
-            .first != nil
-        if syncPolicyInPlay {
-            let synced = try? Lattice(
-                Memory.self, Edge.self, SyncConfig.self,
-                configuration: .init(fileURL: URL(fileURLWithPath: syncedDbPath),
-                                     migration: engramMigrations,
-                                     busyTimeoutMs: hookBusyTimeoutMs)
-            )
-            syncedRef = synced?.sendableReference
-            sessionLog("initMemoryTools: synced lattice \(synced != nil ? "opened" : "FAILED to open") at \(syncedDbPath)", sessionId: sessionId)
-        } else {
-            sessionLog("initMemoryTools: synced DB present but no SyncConfig row has policy .sync — skipping the synced open", sessionId: sessionId)
+    let isUnified = defaultDbPath.hasSuffix("/" + EngramUnifiedStore.databaseFileName)
+    let tools: MemoryTools
+    if isUnified {
+        configureLatticeLogging(sessionId: sessionId)
+        tools = MemoryTools(unifiedRef: lattice.sendableReference, embedder: embedder)
+    } else {
+        var syncedRef: LatticeThreadSafeReference?
+        let claudeDir = (defaultDbPath as NSString).deletingLastPathComponent
+        let syncedDbPath = SyncService.syncedDbPath(claudeDir: claudeDir)
+        if attachSecondary, FileManager.default.fileExists(atPath: syncedDbPath) {
+            let syncPolicyInPlay = lattice.objects(SyncConfig.self)
+                .where { $0.policy == .sync }
+                .first != nil
+            if syncPolicyInPlay {
+                let synced = try? Lattice(
+                    Memory.self, Edge.self, SyncConfig.self,
+                    configuration: EngramUnifiedStore.configuration(
+                        fileURL: URL(fileURLWithPath: syncedDbPath),
+                        migration: engramMigrations,
+                        busyTimeoutMs: hookBusyTimeoutMs
+                    )
+                )
+                syncedRef = synced?.sendableReference
+                sessionLog("initMemoryTools: synced lattice \(synced != nil ? "opened" : "FAILED to open") at \(syncedDbPath)", sessionId: sessionId)
+            } else {
+                sessionLog("initMemoryTools: synced DB present but no SyncConfig row has policy .sync — skipping the synced open", sessionId: sessionId)
+            }
         }
-    }
 
-    // Per-session Lattice logging — opt-in, see `configureLatticeLogging`.
-    configureLatticeLogging(sessionId: sessionId)
+        // Per-session Lattice logging — opt-in, see `configureLatticeLogging`.
+        configureLatticeLogging(sessionId: sessionId)
 
-    // Group spokes — the same membership-scoped union the MCP server reads.
-    // Without these the advise hook injects only personal memories, which is
-    // the whole point of group sync missing from the surface where teammates'
-    // knowledge is supposed to show up unprompted.
-    var groupRefs: [MemoryTools.GroupSpokeRef] = []
-    for spoke in attachSecondary ? SyncService.discoverGroupSpokes(claudeDir: claudeDir) : [] {
-        guard let lattice = try? Lattice(
-            Memory.self, Edge.self, GroupProjectMap.self,
-            configuration: .init(fileURL: URL(fileURLWithPath: spoke.path),
-                                 migration: engramMigrations,
-                                 busyTimeoutMs: hookBusyTimeoutMs)
-        ) else {
-            sessionLog("initMemoryTools: FAILED to open group spoke at \(spoke.path)", sessionId: sessionId)
-            continue
+        var groupRefs: [MemoryTools.GroupSpokeRef] = []
+        for spoke in attachSecondary ? SyncService.discoverGroupSpokes(claudeDir: claudeDir) : [] {
+            guard let lattice = try? Lattice(
+                Memory.self, Edge.self, GroupProjectMap.self,
+                configuration: EngramUnifiedStore.configuration(
+                    fileURL: URL(fileURLWithPath: spoke.path),
+                    migration: engramMigrations,
+                    busyTimeoutMs: hookBusyTimeoutMs
+                )
+            ) else {
+                sessionLog("initMemoryTools: FAILED to open group spoke at \(spoke.path)", sessionId: sessionId)
+                continue
+            }
+            groupRefs.append(.init(groupId: spoke.groupId, path: spoke.path,
+                                   ref: lattice.sendableReference))
         }
-        groupRefs.append(.init(groupId: spoke.groupId, path: spoke.path,
-                               ref: lattice.sendableReference))
-    }
-    sessionLog("initMemoryTools: \(groupRefs.count) group spoke(s) attached", sessionId: sessionId)
+        sessionLog("initMemoryTools: \(groupRefs.count) group spoke(s) attached", sessionId: sessionId)
 
-    let tools = MemoryTools(localRef: lattice.sendableReference, syncedRef: syncedRef,
+        tools = MemoryTools(localRef: lattice.sendableReference, syncedRef: syncedRef,
                             groupRefs: groupRefs, embedder: embedder)
+    }
     // Every hook recall INJECTS its output into a tool-capable session, so
     // the hook path always fences foreign-authored content; the per-device
     // opt-out ("memory-hooks group-advise off" or the visualizer settings

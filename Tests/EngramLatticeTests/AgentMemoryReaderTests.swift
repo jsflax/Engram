@@ -250,10 +250,10 @@ struct AgentMemoryReaderTests {
         try check(sqlite3_create_function(db, "sync_disabled", 0, SQLITE_UTF8, nil,
             { context, _, _ in sqlite3_result_int(context, 1) }, nil, nil), "register fixture audit suppression")
         if registerWriterEpoch {
-            // Simulate a current storage writer only on this disposable fixture connection.
+            // Simulate a current storage writer (LatticeCore 4.0 Epoch 10) only on this disposable fixture connection.
             try check(sqlite3_create_function(db, "lattice_storage_writer_epoch", 0,
                 SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS, nil,
-                { context, _, _ in sqlite3_result_int(context, 9) }, nil, nil), "register fixture writer epoch")
+                { context, _, _ in sqlite3_result_int(context, 10) }, nil, nil), "register fixture writer epoch")
         }
         let originalTrigger = try triggerSQL()
         try execute("BEGIN IMMEDIATE")

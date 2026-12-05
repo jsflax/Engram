@@ -64,4 +64,31 @@ public enum GroupProjectMapWriter {
             return false
         }
     }
+
+    /// Unified Sync v2 (`memory-v2.sqlite`) overload writing `GroupProjectMap`
+    /// directly inside `scoped` (`"group:<gid>"`) without opening a separate spoke file.
+    @discardableResult
+    public static func upsert(into scoped: ScopedLattice,
+                              me: UUID,
+                              localProject: String,
+                              log: (String) -> Void = { print($0) }) -> Bool {
+        if let existing = scoped.objects(GroupProjectMap.self)
+            .where({ $0.memberUserId == me && $0.localProject == localProject })
+            .first {
+            if existing.groupProject != localProject {
+                existing.groupProject = localProject
+                existing.updatedAt = Date()
+            }
+            return true
+        }
+        do {
+            try scoped.add(GroupProjectMap(memberUserId: me,
+                                           localProject: localProject,
+                                           groupProject: localProject))
+            return true
+        } catch {
+            log("[GroupProjectMapWriter] scoped insert failed: \(error)")
+            return false
+        }
+    }
 }

@@ -311,14 +311,40 @@ extension MemoryTools {
                 throw MCPError.invalidParams("parent_id \(parentGid.uuidString) not found")
             }
         }
-        try localLattice.add(memory)
+        let unifiedTargetScope: EngramScope? = unifiedStoreMode
+            ? EngramScopeResolver.targetScope(
+                isPrivate: memory.isPrivate,
+                project: project,
+                in: localLattice,
+                userId: authorID
+            )
+            : nil
+        func addEdgeRespectingScope(_ edge: Edge, targetMemoryId: UUID) throws {
+            guard let targetScope = unifiedTargetScope else {
+                try localLattice.add(edge)
+                return
+            }
+            if targetScope == .localPrivate {
+                try localLattice.scoped(.localPrivate).add(edge)
+            } else if let other = localLattice.objects(Memory.self).where({ $0.globalId == targetMemoryId }).first,
+                      EngramScopeManager.scopeKey(of: other) == targetScope.key {
+                try localLattice.scoped(targetScope).add(edge)
+            } else {
+                try localLattice.scoped(.localPrivate).add(edge)
+            }
+        }
+        if let targetScope = unifiedTargetScope {
+            try localLattice.scoped(targetScope).add(memory)
+        } else {
+            try localLattice.add(memory)
+        }
         guard let memoryGlobalId = memory.globalId else {
             throw MCPError.internalError("Failed to persist memory — globalId is nil after add()")
         }
         // Auto-create part_of edge when parent_id is provided
         if let parentGid = parentGidValue {
             let edge = Edge(sourceGlobalId: memoryGlobalId, targetGlobalId: parentGid, relation: .partOf, authorUserId: authorID)
-            try localLattice.add(edge)
+            try addEdgeRespectingScope(edge, targetMemoryId: parentGid)
             guard let edgeID = edge.globalId else {
                 throw MCPError.internalError("Failed to persist edge — globalId is nil after add()")
             }
@@ -331,7 +357,7 @@ extension MemoryTools {
         if let epGid = episodeId,
            localLattice.objects(Memory.self).where({ $0.globalId == epGid }).first != nil {
             let edge = Edge(sourceGlobalId: memoryGlobalId, targetGlobalId: epGid, relation: .partOf, authorUserId: authorID)
-            try localLattice.add(edge)
+            try addEdgeRespectingScope(edge, targetMemoryId: epGid)
             guard let edgeID = edge.globalId else {
                 throw MCPError.internalError("Failed to persist edge — globalId is nil after add()")
             }
@@ -353,7 +379,7 @@ extension MemoryTools {
             guard !(forwardEdge || reverseEdge) else { continue }
 
             let edge = Edge(sourceGlobalId: memoryGlobalId, targetGlobalId: candidateGlobalId, relation: .relatesTo, authorUserId: authorID)
-            try localLattice.add(edge)
+            try addEdgeRespectingScope(edge, targetMemoryId: candidateGlobalId)
             guard let edgeID = edge.globalId else {
                 throw MCPError.internalError("Failed to persist edge — globalId is nil after add()")
             }
@@ -403,7 +429,7 @@ extension MemoryTools {
                 guard !(forwardLinked || reverseLinked) else { continue }
 
                 let edge = Edge(sourceGlobalId: memoryGlobalId, targetGlobalId: hubGlobalId, relation: .relatesTo, authorUserId: authorID)
-                try localLattice.add(edge)
+                try addEdgeRespectingScope(edge, targetMemoryId: hubGlobalId)
                 guard let edgeID = edge.globalId else {
                     throw MCPError.internalError("Failed to persist edge — globalId is nil after add()")
                 }
@@ -450,7 +476,7 @@ extension MemoryTools {
                         .first != nil
                     if !alreadyLinked {
                         let edge = Edge(sourceGlobalId: memoryGlobalId, targetGlobalId: hubGlobalId, relation: .partOf, authorUserId: authorID)
-                        try localLattice.add(edge)
+                        try addEdgeRespectingScope(edge, targetMemoryId: hubGlobalId)
                         guard let edgeID = edge.globalId else {
                             throw MCPError.internalError("Failed to persist edge — globalId is nil after add()")
                         }
@@ -762,6 +788,9 @@ extension MemoryTools {
             // The dedicated bump handle writes only hub copies; a personal
             // mirror-only result is deliberately left unchanged.
             var bumpTargets: [Memory] = filtered.map(\.object).filter { m in
+                if unifiedStoreMode {
+                    return EngramScopeManager.scope(of: m)?.groupId == nil
+                }
                 guard !groupSpokes.isEmpty else { return true }
                 guard let gid = m.globalId else { return false }
                 return isHubResident(gid)
@@ -861,6 +890,9 @@ extension MemoryTools {
                     // Same spoke-resident exclusion as the direct results:
                     // a bump on a group row is a write to every member.
                     bumpTargets.append(contentsOf: connected.map(\.memory).filter { m in
+                        if unifiedStoreMode {
+                            return EngramScopeManager.scope(of: m)?.groupId == nil
+                        }
                         guard !groupSpokes.isEmpty else { return true }
                         guard let gid = m.globalId else { return false }
                         return isHubResident(gid)
@@ -1268,10 +1300,26 @@ extension MemoryTools {
                 }
                 if let priv = a.isPrivate {
                     let old = mem.isPrivate
+                    let wasGroupShared = isGroupShared(mem)
                     mem.isPrivate = priv
                     changes.append("private: \(old) → \(priv)")
-                    if priv && !old && isGroupShared(mem) {
+                    if priv && !old && wasGroupShared {
                         changes.append("⚠️ retracted from the group: the group's copy (including any teammate edits) is removed for all members")
+                    }
+                }
+                if unifiedStoreMode && (a.isPrivate != nil || a.setProject != nil) {
+                    let newScope = EngramScopeResolver.targetScope(
+                        isPrivate: mem.isPrivate,
+                        project: mem.project,
+                        in: writeLattice,
+                        userId: currentUserId
+                    )
+                    if EngramScopeManager.moveMemoryInCurrentTransaction(
+                        mem,
+                        to: newScope,
+                        in: writeLattice
+                    ) {
+                        changes.append("scope: → \(newScope.key)")
                     }
                 }
                 if a.undelete == true, mem.deletedAt != nil {
