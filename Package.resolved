@@ -1,5 +1,5 @@
 {
-  "originHash" : "2fca6339e5f1cb2db560adf51845bfd240bc425a7d699ad91232d358abd3bb7e",
+  "originHash" : "b61e771366411f5f5bd728b04a5c5178974937e3f39773d74eda167dca6a36e9",
   "pins" : [
     {
       "identity" : "appauth-ios",
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jsflax/LatticeCore.git",
       "state" : {
-        "revision" : "aaf63c6083b2222442efea9512a2f20bc349855c",
-        "version" : "4.0.2"
+        "revision" : "f7a60886756a0da8bfdc9fe0a87d8b02fc2bacb5",
+        "version" : "4.0.3"
       }
     },
     {
