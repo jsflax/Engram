@@ -78,8 +78,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jsflax/lattice.git",
       "state" : {
-        "revision" : "01595ba5b632d6395a6dd3c7b9b7e7abe489f69c",
-        "version" : "4.0.0"
+        "revision" : "6bf3809d4edf1795cf88bb649dae46b2a22ae0ed",
+        "version" : "4.0.1"
       }
     },
     {
