@@ -192,7 +192,11 @@ public struct MemoryOperationLedger {
         // configured above this bound cannot provide this interactive budget.
         guard timeout > 0, timeout <= 2_000 else { throw MemoryOperationError.storageUnavailable }
         let started = ProcessInfo.processInfo.systemUptime
-        let maximumElapsed = 6.25
+        // Two full 2 s busy waits fit (matching LatticeBeginRetry.defaultTotalCapSeconds),
+        // leaving headroom inside both the 6 s interactive busy-response budget and the
+        // 8 s locked-startup bound (2 s planner refresh + 4.1 s bootstrap) even when
+        // SQLite 3.51+ honors busy_timeout without overshooting.
+        let maximumElapsed = 4.5
         for attempt in 0..<3 {
             guard ProcessInfo.processInfo.systemUptime - started + Double(timeout) / 1_000 <= maximumElapsed else {
                 throw MemoryOperationError.storageUnavailable
