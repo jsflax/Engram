@@ -3,12 +3,12 @@
     <channel>
         <title>Engram</title>
         <item>
-            <title>0.16.0</title>
-            <pubDate>Sat, 14 Nov 2026 19:43:37 +0000</pubDate>
-            <sparkle:version>47</sparkle:version>
-            <sparkle:shortVersionString>0.16.0</sparkle:shortVersionString>
+            <title>0.17.7</title>
+            <pubDate>Sun, 06 Dec 2026 16:58:29 +0000</pubDate>
+            <sparkle:version>48</sparkle:version>
+            <sparkle:shortVersionString>0.17.7</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/jsflax/Engram/releases/download/v0.16.0/Engram-0.16.0.dmg" length="131502183" type="application/octet-stream" sparkle:edSignature="Y3z50c3trQEOSgODrMirZz9Htzr6tYylkjptRttxsWOukaaO8YNWeSUaWUIM3NgcfiXedeWwOrnxlXg1je2jCQ=="/>
+            <enclosure url="https://github.com/jsflax/Engram/releases/download/v0.17.7/Engram-0.17.7.dmg" length="133493508" type="application/octet-stream" sparkle:edSignature="OupLubymVKNC854KdIaMAPzEP7J+bw04rHGBq8ocG8GqNnh2rbiqnIOXp1LSGyVy1R6fzwhfhI3c1VeVDwXqCA=="/>
         </item>
     </channel>
 </rss>
