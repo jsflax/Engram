@@ -74,7 +74,7 @@ class ParserContext:
         _require(isinstance(root, Path) and root.is_absolute() and root.resolve(strict=True) == root,
                  "untrusted_root")
         _require(not durable._directory(root).st_mode & 0o077, "untrusted_root")
-        admission._uuid(session_id, 7)
+        admission._uuid(session_id, (4, 7))
         self.root, self.session_id = root, session_id
         _require(verify_coverage is None or callable(verify_coverage), "invalid_coverage_validator")
         self._verify_coverage = verify_coverage

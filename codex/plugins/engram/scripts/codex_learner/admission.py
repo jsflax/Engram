@@ -138,8 +138,9 @@ def _uuid(value, version):
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError) as error:
         raise ValueError("admission_invalid_uuid") from error
+    versions = version if isinstance(version, (tuple, set, frozenset)) else (version,)
     _require(str(parsed) == value and parsed.variant == uuid.RFC_4122
-             and parsed.version == version, "unqualified_uuid")
+             and parsed.version in versions, "unqualified_uuid")
     return parsed
 
 
@@ -228,8 +229,9 @@ def _frontier(origin, offset=None):
             _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                      and file_identity.capture_fd(stream.fileno()) == identity,
                      "transcript_identity_changed")
+            min_meta = 0 if origin.get("source") == "antigravity" else 1
             _require(type(origin["initial_meta_bytes"]) is int
-                     and 0 < origin["initial_meta_bytes"] <= MAX_BYTES, "invalid_initial_metadata_size")
+                     and min_meta <= origin["initial_meta_bytes"] <= MAX_BYTES, "invalid_initial_metadata_size")
             initial = stream.read(origin["initial_meta_bytes"])
             _require(len(initial) == origin["initial_meta_bytes"]
                      and hashlib.sha256(initial).hexdigest() == origin["initial_meta_sha256"],
@@ -244,7 +246,7 @@ def _frontier(origin, offset=None):
         start = max(0, offset - ANCHOR_BYTES)
         stream.seek(start)
         data = stream.read(offset - start)
-        _require(len(data) == offset - start and data.endswith(b"\n"), "frontier_not_complete_line")
+        _require(len(data) == offset - start and (offset == 0 or data.endswith(b"\n")), "frontier_not_complete_line")
         if stable:
             after = os.fstat(stream.fileno())
             current = _canonical(origin["transcript_path"]).stat(follow_symlinks=False)
@@ -345,7 +347,7 @@ def check(root: Path, request: dict) -> dict:
 
 def state_paths(root: Path, sid: str) -> dict:
     """Reject symlink/special-file state paths before cursor/receipt adoption."""
-    _uuid(sid, 7)
+    _uuid(sid, (4, 7))
     result = {}
     for name in ("admissions", "sessions", "pending"):
         parent = root / name

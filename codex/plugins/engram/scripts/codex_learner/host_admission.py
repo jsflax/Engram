@@ -5,12 +5,14 @@ first observed event records EOF and never backfills existing history. Subsequen
 Stop and automatic PreCompact events can learn only appended visible messages.
 Local metadata is provenance, not authentication against the account owner.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import uuid
 
 from . import admission, file_identity
 from .transcript import inspect_rollout, _metadata_from_line
@@ -18,8 +20,10 @@ from .transcript import inspect_rollout, _metadata_from_line
 MODE = "host_sessions_v1"
 MODE_V2 = "host_sessions_v2"
 MODES = (MODE, MODE_V2)
-OBSERVE_EVENTS = {"SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "PreCompact", "SessionEnd"}
+OBSERVE_EVENTS = {"SessionStart", "UserPromptSubmit", "PreInvocation", "SubagentStart", "SubagentStop", "Stop", "PreCompact", "SessionEnd"}
 LEARN_EVENTS = {"Stop", "SubagentStop", "PreCompact"}
+AGY_CLI_VERSION = "antigravity-transcript-v1"
+AGY_VARIANTS = ("antigravity", "antigravity-cli", "antigravity-ide")
 
 
 def mode(root):
@@ -50,9 +54,89 @@ def policy(root):
     return value, raw
 
 
+def _agy_brain_roots():
+    roots = []
+    seen = set()
+    override = os.environ.get("ENGRAM_AGY_BRAIN_DIR", "").strip()
+    if override:
+        candidates = [Path(p).expanduser() for p in override.split(":") if p.strip()]
+    else:
+        home = Path.home()
+        candidates = [home / ".gemini" / variant / "brain" for variant in AGY_VARIANTS]
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if str(resolved) not in seen and resolved.is_dir():
+            seen.add(str(resolved))
+            roots.append(resolved)
+    return roots
+
+
+def _matching_agy_brain(path: Path):
+    for brain in _agy_brain_roots():
+        if path.is_relative_to(brain):
+            return brain
+    return None
+
+
+def _agy_origin(value, payload, path: Path, brain: Path):
+    sid = payload.get("session_id")
+    stable = is_v2(value)
+    admission._directory(brain)
+    parts = path.relative_to(brain).parts
+    admission._require(len(parts) == 4 and parts[1:] == (".system_generated", "logs", "transcript.jsonl"),
+                       "invalid_rollout_layout")
+    canonical_sid = parts[0]
+    admission._uuid(canonical_sid, (4, 7))
+    admission._require(sid == canonical_sid, "metadata_session_mismatch")
+    admission._require(payload.get("agent_id") in (None, canonical_sid), "metadata_agent_mismatch")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        admission._require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+                           "file_not_owned_regular")
+        identity = file_identity.capture_fd(stream.fileno()) if stable else None
+        first_line = stream.readline(admission.MAX_BYTES + 1) if info.st_size > 0 else b""
+        if stable:
+            admission._require(file_identity.capture_fd(stream.fileno()) == identity,
+                               "transcript_identity_changed")
+            after = os.fstat(stream.fileno())
+            current = admission._canonical(str(path)).stat(follow_symlinks=False)
+            admission._require((after.st_dev, after.st_ino, after.st_uid, after.st_mode)
+                               == (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
+                               == (current.st_dev, current.st_ino, current.st_uid, current.st_mode),
+                               "transcript_identity_changed")
+    if first_line:
+        admission._require(len(first_line) <= admission.MAX_BYTES and first_line.endswith(b"\n"),
+                           "initial_metadata_incomplete")
+        record = admission._json(first_line)
+        admission._require("engram-session-learner" not in str(record.get("source", "")),
+                           "learner_transcript")
+    project = admission._canonical(payload.get("cwd"))
+    project_binding = admission._directory_binding(project, stable_identity=stable)
+    admission._require(payload.get("cwd") == str(project), "project_mismatch")
+    birth = getattr(info, "st_birthtime", info.st_ctime)
+    created_us = max(0, int(round(float(birth) * 1_000_000)))
+    created = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=created_us)
+    now = datetime.now(timezone.utc)
+    if created > now:
+        created = now
+    transcript_binding = {"identity": identity} if stable else {"device": info.st_dev, "inode": info.st_ino}
+    return {"session_id": canonical_sid, "transcript_path": str(path), **transcript_binding,
+            "uid": info.st_uid, "initial_meta_bytes": 0,
+            "initial_meta_sha256": hashlib.sha256(b"").hexdigest(), "source": "antigravity",
+            "cli_version": AGY_CLI_VERSION, "origin_metadata_timestamp": admission._utc(created),
+            "project": project_binding}
+
+
 def _origin(value, payload):
     sid = payload.get("session_id")
     path = admission._canonical(payload.get("transcript_path"))
+    brain = _matching_agy_brain(path)
+    if brain is not None:
+        return _agy_origin(value, payload, path, brain)
     stable = is_v2(value)
     sessions = admission._bound_directory(value["sessions_dir"], stable_identity=stable)
     admission._require(path.is_relative_to(sessions), "transcript_outside_sessions")
@@ -100,7 +184,7 @@ def _origin(value, payload):
 
 def ensure_no_migration_hold(root, sid):
     """Any marker or unsafe marker path holds learning; its contents grant nothing."""
-    admission._uuid(sid, 7)
+    admission._uuid(sid, (4, 7))
     parent = root / "migration-holds"
     try:
         info = parent.lstat()
@@ -120,7 +204,7 @@ def ensure_no_migration_hold(root, sid):
 
 
 def _entry_path(root, sid):
-    admission._uuid(sid, 7)
+    admission._uuid(sid, (4, 7))
     parent = root / "enrollments"
     admission._require(not parent.is_symlink(), "state_directory_symlink")
     if parent.exists():
@@ -148,13 +232,68 @@ def _validate_entry(root, value, payload):
     return entry
 
 
+def _private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.chmod(0o700)
+    return path
+
+
+def _atomic_json(path: Path, value: object) -> None:
+    _private_dir(path.parent)
+    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as stream:
+            os.chmod(temp, 0o600)
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _admission_digest(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def _transcript_identity_fields(binding: dict) -> dict:
+    if binding.get("mode") == MODE_V2:
+        return {"identity": binding["identity"]}
+    return {"device": binding["device"], "inode": binding["inode"]}
+
+
+def _ensure_agy_session_state(root, value, policy_raw, entry):
+    """Publish initial durable admission + cursor pair at the enrolled frontier."""
+    sid = entry["session_id"]
+    paths = admission.state_paths(root, sid)
+    record_path, state_path = paths["admissions"], paths["sessions"]
+    if record_path.exists():
+        return
+    admission._require(not state_path.exists() and not paths["pending"].exists(),
+                       "unowned_existing_state")
+    binding = {**entry, "cutoff": value["cutoff"],
+               "policy_sha256": hashlib.sha256(policy_raw).hexdigest(),
+               "state_dir": str(root), "mode": value["mode"]}
+    state = {"session_id": sid, "transcript_path": binding["transcript_path"],
+             **_transcript_identity_fields(binding),
+             "offset": binding["frontier_offset"], "admission": binding,
+             "recent_messages": [], "current_turn_id": None, "status": "enrolled_frontier"}
+    record = {"binding": binding, "state_sha256": _admission_digest(state),
+              "last_event": None, "processing": None}
+    _atomic_json(record_path, record)
+    _atomic_json(state_path, state)
+
+
 def observe(root, payload):
     """Register a task at observed EOF; caller holds the root's enqueue lock.
 
     Returns (canonical task id, newly enrolled, fresh child eligible immediately). Existing entries are validated,
     never re-captured, even on SessionStart/resume/compaction or package upgrades.
     """
-    value, _ = policy(root)
+    value, policy_raw = policy(root)
     event = payload.get("hook_event_name")
     admission._require(event in OBSERVE_EVENTS, "unqualified_event")
     if event == "PreCompact":
@@ -162,7 +301,9 @@ def observe(root, payload):
     origin = _origin(value, payload)
     path = _entry_path(root, origin["session_id"])
     if path.exists():
-        _validate_entry(root, value, payload)
+        entry = _validate_entry(root, value, payload)
+        if origin.get("source") == "antigravity":
+            _ensure_agy_session_state(root, value, policy_raw, entry)
         return origin["session_id"], False, False
     ensure_no_migration_hold(root, origin["session_id"])
     # Never adopt state from another admission or silently reset missing entries.
@@ -171,6 +312,16 @@ def observe(root, payload):
     parsed = inspect_rollout(origin["transcript_path"], stable_identity=is_v2(value))
     if is_v2(value):
         admission._require(parsed.identity == origin["identity"], "transcript_identity_changed")
+    if origin.get("source") == "antigravity":
+        # Starting Frontier Law: fresh SessionStart begins at byte 0; lazy
+        # PreInvocation/Stop on an un-enrolled conversation captures current EOF.
+        frontier_target = 0 if (event == "SessionStart" and not payload.get("lazy_enrollment")) else None
+        frontier = admission._frontier(origin, frontier_target)
+        entry = {**origin, **frontier, "captured_at": admission._utc(datetime.now(timezone.utc)),
+                 "activation_id": value["activation_id"]}
+        _atomic_json(path, entry)
+        _ensure_agy_session_state(root, value, policy_raw, entry)
+        return origin["session_id"], True, False
     # A newly spawned child can finish before any child-start hook exposes its
     # transcript. Its known inherited-history boundary keeps the initial visible
     # excerpt child-only, and the cutoff excludes pre-installation children.
@@ -183,9 +334,7 @@ def observe(root, payload):
     frontier = admission._frontier(origin, parsed.start_offset if fresh_child else None)
     entry = {**origin, **frontier, "captured_at": admission._utc(datetime.now(timezone.utc)),
              "activation_id": value["activation_id"]}
-    # Import here to avoid a module cycle; publication is a metadata-only atomic write.
-    from .runner import atomic_json
-    atomic_json(path, entry)
+    _atomic_json(path, entry)
     return origin["session_id"], True, fresh_child
 
 
@@ -223,7 +372,7 @@ def enrollment_ids(root):
     result = []
     for path in parent.glob("*.json"):
         try:
-            admission._uuid(path.stem, 7)
+            admission._uuid(path.stem, (4, 7))
         except ValueError:
             continue
         result.append(path.stem)

@@ -50,7 +50,8 @@ RESOURCE_FILES = {
 SOURCE_ROOTS = {".codex-plugin", ".mcp.json", "README.md", "LICENSE", "PROVENANCE.json",
                 "assets", "hooks", "scripts", "skills"}
 RUNTIME_SCRIPTS = (
-    "engram-hook", "engram_hook.py", "recall_hook.py", "lifecycle_hook.py",
+    "engram-hook", "engram_hook.py", "agy-engram-hook", "agy_engram_hook.py",
+    "recall_hook.py", "lifecycle_hook.py",
     "learner_router.py", "codex_learner.py", "codex_learner/__init__.py",
     "codex_learner/admission.py", "codex_learner/host_admission.py",
     "codex_learner/learner_prompt.md", "codex_learner/learner_prompt_project.md",
@@ -130,7 +131,7 @@ def inspect_source(source: Path, version: str) -> dict[str, Path]:
         relative = Path(name)
         require(relative.parts[0] in SOURCE_ROOTS, f"unexpected plugin source: {name}")
         require(relative.suffix in {".json", ".py", ".md", ".yaml", ".png"}
-                or name in {"LICENSE", "scripts/engram-hook"}, f"unexpected source file: {name}")
+                or name in {"LICENSE", "scripts/engram-hook", "scripts/agy-engram-hook"}, f"unexpected source file: {name}")
         if relative.suffix != ".png":
             require(path.stat().st_size <= 2 * 1024 * 1024, f"oversize source text: {name}")
             text = path.read_text(encoding="utf-8")
@@ -232,7 +233,7 @@ def write_archive(raw, files: dict[str, Path | bytes]) -> None:
                 archive.addfile(entry)
             for name, value in sorted(files.items()):
                 entry = tarfile.TarInfo("engram/" + name)
-                entry.mode = 0o755 if name in {"bin/memory", "scripts/engram-hook"} else 0o644
+                entry.mode = 0o755 if name in {"bin/memory", "scripts/engram-hook", "scripts/agy-engram-hook"} else 0o644
                 entry.size = len(value) if isinstance(value, bytes) else value.stat().st_size
                 if isinstance(value, bytes):
                     archive.addfile(entry, io.BytesIO(value))

@@ -239,6 +239,13 @@ def residual_paths(root: Path, run_id: str):
         codex_home() / "config.toml", selected.package_root, selected.candidate_store)
 
 
+def _is_uuid7(value: str) -> bool:
+    try:
+        return uuid.UUID(value).version == 7
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def has_recoverable_transition(root: Path, session_id: str) -> bool:
     if os.path.lexists(root / "publications" / session_id / "active.json"):
         return True
@@ -262,14 +269,19 @@ def has_recoverable_transition(root: Path, session_id: str) -> bool:
         # A damaged admission must not hide a retained legacy recovery proof
         # when its pending request is paused. Recovery will surface the hold.
         pass
+    if not _is_uuid7(session_id):
+        return False
     try:
         from . import legacy_reconciliation
         if legacy_reconciliation.needs_recovery(root, session_id):
             return True
     except (OSError, ValueError):
         pass
-    from . import residual_publication
-    return residual_publication.needs_recovery(root, session_id)
+    try:
+        from . import residual_publication
+        return residual_publication.needs_recovery(root, session_id)
+    except (OSError, ValueError):
+        return False
 
 
 def validate_request(payload: dict, root: Path) -> dict:
@@ -584,7 +596,12 @@ def resume_pending(root: Path, session_id: str, *, spawn: bool = True) -> bool:
     return True
 
 
-def spawn_worker(root: Path) -> None:
+def session_provenance(request: dict) -> str:
+    prefix = "antigravity-session:" if request.get("admission", {}).get("source") == "antigravity" else "codex-session:"
+    return prefix + request["session_id"]
+
+
+def spawn_worker(root: Path, *, session_id: str | None = None) -> None:
     entry = Path(__file__).resolve().parents[1] / "codex_learner.py"
     log = root / "worker.log"
     with log.open("ab") as out:
@@ -592,7 +609,10 @@ def spawn_worker(root: Path) -> None:
         env = dict(os.environ, CLAUDE_PLUGIN_ROOT=str(entry.parent.parent))
         env.pop(runtime_routing.HOP, None)  # New independent batch, not an exec hop.
         env.pop(runtime_routing.HOOK_DEADLINE, None)
-        subprocess.Popen([sys.executable, "-B", str(entry), "worker", "--state-dir", str(root)],
+        argv = [sys.executable, "-B", str(entry), "worker", "--state-dir", str(root)]
+        if session_id:
+            argv += ["--session-id", session_id]
+        subprocess.Popen(argv,
                          env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                          start_new_session=True, close_fds=True)
 
@@ -657,7 +677,7 @@ def learner_command(root: Path, run_dir: Path, request: dict, config: dict, *, p
         execution_config["provider_mode"] = PLANNING_MODE
     transport_path = run_dir / "transport.json"
     atomic_json(transport_path, {"transport": memory, "audit_path": str(run_dir / "mcp-audit.jsonl"),
-                               "provenance": "codex-session:" + request["session_id"],
+                               "provenance": session_provenance(request),
                                "allowed_tools": sorted(allowed),
                                "max_tool_calls": config["max_tool_calls"], "max_writes": config["max_writes"],
                                **execution_config})
@@ -940,7 +960,7 @@ def run_codex(root: Path, run_dir: Path, request: dict, excerpt, config: dict, *
         schema, template_name = RESULT_SCHEMA, "learner_prompt_legacy.md"
     atomic_json(run_dir / "schema.json", schema)
     system = render_learner_prompt(Path(__file__).with_name(template_name).read_text(), config, planning=planning)
-    provenance = "codex-session:" + request["session_id"]
+    provenance = session_provenance(request)
     if not planning:
         provenance += "; transcript bytes " + str(excerpt.next_offset) + "; " + utc()
     prompt = system + "\n\nSource provenance: " + provenance + "\nWorking-directory context: " + str(request.get("cwd"))
@@ -1056,7 +1076,7 @@ def run_codex(root: Path, run_dir: Path, request: dict, excerpt, config: dict, *
             result = journal._json(raw, journal.MAX_INPUT)
             manifest, _ = journal.read_manifest(run_dir)
             backend = journal._json(journal._unseal(manifest["inputs"]["backend_config"]))
-            learner_plan.validate_proposal(result, provenance="codex-session:" + request["session_id"],
+            learner_plan.validate_proposal(result, provenance=session_provenance(request),
                 allowed_tools=memory_config.allowed_tools(backend["memory"], READ_TOOLS | WRITE_TOOLS),
                 max_tool_calls=config["max_tool_calls"], max_writes=config["max_writes"],
                 read_calls=observed["read_calls"],
@@ -1358,15 +1378,63 @@ def _check_retry_lock(root, fd, directory_identity):
         raise ValueError("admission_retry_lock_changed")
 
 
-def worker(root: Path) -> int:
+def _needs_provider_for_pending(root: Path, request: dict, config: dict) -> bool:
+    """Check whether a targeted pending request requires provider/native admission."""
+    try:
+        sid = request["session_id"]
+        if has_recoverable_transition(root, sid):
+            return True
+        state = load_json(root / "sessions" / (sid + ".json"))
+        if not isinstance(state, dict) or "offset" not in state:
+            return True
+        if requires_reconciliation(state) or state.get("retry_after", 0) > time.time():
+            return False
+        stable = request.get("admission", {}).get("mode") == host_admission.MODE_V2
+        stable_kwargs = {"stable_identity": True} if stable else {}
+        offset = state["offset"]
+        excerpt = read_excerpt(request["transcript_path"], offset, max_chars=config["max_chars"],
+                               max_scan_bytes=config["max_scan_bytes"],
+                               recent_messages=state.get("recent_messages"),
+                               current_turn_id=state.get("current_turn_id"), **stable_kwargs)
+        ceiling = min(config["max_scan_bytes"], learner_settings.MAX_PLANNING_EXCERPT_CHARS)
+        prev = config["max_chars"]
+        for limit in (48000, ceiling):
+            if excerpt.text or excerpt.blocked_reason != "message_exceeds_char_limit":
+                break
+            if limit <= prev:
+                continue
+            excerpt = read_excerpt(request["transcript_path"], offset, max_chars=limit,
+                                   max_scan_bytes=config["max_scan_bytes"],
+                                   recent_messages=state.get("recent_messages"),
+                                   current_turn_id=state.get("current_turn_id"), **stable_kwargs)
+            prev = limit
+        if excerpt.blocked_reason and not excerpt.text:
+            return False
+        if not excerpt.text:
+            return False
+        if len(excerpt.text) < config["min_chars"] and request.get("event") in {"Stop", "SubagentStop"} and not excerpt.has_more:
+            return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def worker(root: Path, *, session_id: str | None = None) -> int:
+    sleep_raw = os.environ.get("ENGRAM_AGY_WORKER_SLEEP_SECONDS", "").strip()
+    if sleep_raw:
+        with contextlib.suppress(ValueError):
+            delay_s = float(sleep_raw)
+            if 0 < delay_s <= 30:
+                time.sleep(delay_s)
+    worker_argv = ["worker", "--state-dir", str(root)] + (["--session-id", session_id] if session_id else [])
     try:
         runtime_routing.maybe_exec(Path(__file__).absolute().parents[2], "codex_learner.py",
-                                   ["worker", "--state-dir", str(root)], state_root=root)
+                                   worker_argv, state_root=root)
     except runtime_routing.Refused as exc:
         # Refusal is not leadership or progress; preserve every queued plan.
         print("Engram: " + str(exc), file=sys.stderr)
         return 0
-    attempt = _worker_once(root)
+    attempt = _worker_once(root) if session_id is None else _worker_once(root, target_session_id=session_id)
     if attempt.outcome != "sample" and (attempt.outcome != "deferred"
             or attempt.diagnostic["reason"] not in ADMISSION_TRANSIENT):
         return 0
@@ -1400,10 +1468,13 @@ def worker(root: Path) -> int:
                     break
                 _check_retry_lock(root, retry_fd, directory_identity)
                 runtime_routing.maybe_exec(Path(__file__).absolute().parents[2], "codex_learner.py",
-                    ["worker", "--state-dir", str(root)], state_root=root,
+                    worker_argv, state_root=root,
                     deadline=deadline, allow_handoff=False)
                 if not needs_sample:
-                    attempt = _worker_once(root, expected_policy=policy, retry_fd=retry_fd)
+                    attempt = (_worker_once(root, expected_policy=policy, retry_fd=retry_fd)
+                               if session_id is None
+                               else _worker_once(root, expected_policy=policy, retry_fd=retry_fd,
+                                                 target_session_id=session_id))
                 if attempt.outcome == "sample":
                     # Coalesced from the FIRST sample, under the same finite
                     # deadline. No worker/enqueue/provider/shared lease is held.
@@ -1412,11 +1483,14 @@ def worker(root: Path) -> int:
                         break
                     _check_retry_lock(root, retry_fd, directory_identity)
                     runtime_routing.maybe_exec(Path(__file__).absolute().parents[2], "codex_learner.py",
-                        ["worker", "--state-dir", str(root)], state_root=root,
+                        worker_argv, state_root=root,
                         deadline=deadline, allow_handoff=False)
-                    attempt = _worker_once(root, expected_policy=policy, retry_fd=retry_fd,
-                                           resource_sample=observation if observation is not None else False,
-                                           resource_identity=attempt.resource_identity)
+                    sample_kwargs = dict(expected_policy=policy, retry_fd=retry_fd,
+                                         resource_sample=observation if observation is not None else False,
+                                         resource_identity=attempt.resource_identity)
+                    if session_id is not None:
+                        sample_kwargs["target_session_id"] = session_id
+                    attempt = _worker_once(root, **sample_kwargs)
                 if attempt.outcome == "busy":
                     # A natural worker may be about to refuse admission and
                     # lose retry.lock to us. Do not drop the only wakeup owner.
@@ -1437,15 +1511,24 @@ def worker(root: Path) -> int:
 
 
 def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
-                 resource_sample=None, resource_identity=None) -> WorkerAttempt:
+                 resource_sample=None, resource_identity=None,
+                 target_session_id: str | None = None) -> WorkerAttempt:
     # A missing/inactive policy must not even inspect or pause an old queue.
     active_policy = admission.check_activation(root)
     if expected_policy is not None and active_policy != expected_policy:
         raise ValueError("admission_retry_policy_changed")
+    if target_session_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", target_session_id):
+        raise ValueError("invalid_target_session_id")
     invalid_pending = set()
     recovery_failures = set()
     deferred_plans = set()
     recovery_cache = {}
+
+    def enrolled_candidates():
+        ids = admission.enrollment_ids(root, active_policy)
+        if target_session_id is not None:
+            return [sid for sid in ids if sid == target_session_id]
+        return ids
 
     def recoverable(sid):
         if sid not in recovery_cache:
@@ -1454,7 +1537,7 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
 
     def ready_pending():
         values = []
-        for sid in admission.enrollment_ids(root, active_policy):
+        for sid in enrolled_candidates():
             if sid in recovery_failures or sid in deferred_plans:
                 continue
             p = admission.state_paths(root, sid)["pending"]
@@ -1480,7 +1563,7 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
 
     def recovery_session(schedule):
         # A missing or paused queue slot cannot hide an active publication.
-        for sid in schedule.order("recovery", admission.enrollment_ids(root, active_policy)):
+        for sid in schedule.order("recovery", enrolled_candidates()):
             if (sid in recovery_failures or sid in deferred_plans
                     or not schedule.eligible(sid, time.time())):
                 continue
@@ -1521,7 +1604,12 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
                 choice = select_work(schedule)
             if choice is None:
                 break
-            if shared_lease is None:
+            needs_lease = True
+            if (target_session_id is not None and shared_lease is None
+                    and choice[0] == "pending" and choice[2] is not None
+                    and not _needs_provider_for_pending(root, choice[2][1], config)):
+                needs_lease = False
+            if shared_lease is None and needs_lease:
                 shared_lease = shared_slot.enter_context(spawn_admission.lease(
                     **({"resource_sample": resource_sample, "resource_identity": resource_identity}
                        if resource_sample is not None else {})))
@@ -1547,9 +1635,10 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
                     event_log(root, "worker_admitted", reason="admitted", **diagnostic)
                 except OSError:
                     pass  # Advisory telemetry must not revoke an acquired lease.
-                schedule = worker_schedule.Schedule(root)
-                if schedule.reset:
-                    event_log(root, "worker_schedule_reset", reason="invalid_advisory_metadata_preserved")
+                if target_session_id is None:
+                    schedule = worker_schedule.Schedule(root)
+                    if schedule.reset:
+                        event_log(root, "worker_schedule_reset", reason="invalid_advisory_metadata_preserved")
                 with lock_file(root / "enqueue.lock"):
                     choice = select_work(schedule)
                 if choice is None:
@@ -1557,7 +1646,8 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
             lane, sid, pending_work = choice
             # Scheduler publication is outside enqueue.lock and grants no
             # execution authority. Existing operation checks still run below.
-            schedule.reserve(lane, sid, time.time(), config["retry_seconds"])
+            if target_session_id is None:
+                schedule.reserve(lane, sid, time.time(), config["retry_seconds"])
             if lane == "recovery":
                 try:
                     publisher = publications(root)
@@ -1593,7 +1683,8 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
                         fields["error_code"] = code
                     event_log(root, "publication_recovery_held", session_id=sid, **fields)
                 recovery_cache.pop(sid, None)
-                if (sid not in recovery_failures and sid not in deferred_plans
+                if (target_session_id is None
+                        and sid not in recovery_failures and sid not in deferred_plans
                         and not recoverable(sid)):
                     schedule.recovered(sid)
                 handled += 1
@@ -1662,7 +1753,10 @@ def _worker_once(root: Path, *, expected_policy=None, retry_fd=None,
     with lock_file(root / "enqueue.lock"):
         recovery_cache.clear()
         if select_work(schedule) is not None:
-            spawn_worker(root)
+            if target_session_id is not None:
+                spawn_worker(root, session_id=target_session_id)
+            else:
+                spawn_worker(root)
     return WorkerAttempt("admitted" if shared_lease is not None else "idle")
 
 
@@ -1690,7 +1784,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("enqueue requires --input")
         return 0 if enqueue(root, json.loads(args.input.read_text())) else 1
     if args.command == "worker":
-        return worker(root)
+        return worker(root, session_id=args.session_id) if args.session_id else worker(root)
     if args.command == "retry":
         if not args.session_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", args.session_id):
             parser.error("retry requires a valid --session-id")

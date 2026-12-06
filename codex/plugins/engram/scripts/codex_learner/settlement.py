@@ -563,12 +563,13 @@ def zero_intent_proof(run_dir, manifest, digest, *, reviewed_install=False):
     journal._keys(config, {"execution", "transport", "audit_path", "provenance",
                           "max_tool_calls", "max_writes", "allowed_tools"})
     expected_paths = route["paths"]
+    expected_provenance = ("antigravity-session:" if manifest.get("host") == "antigravity" else "codex-session:") + manifest["session_id"]
     _require(expected_paths["run_dir"] == str(run_dir)
              and expected_paths["root"] == str(run_dir.parent.parent)
              and _same(config["execution"], {**expected_paths, "manifest_sha256": digest})
              and _same(config["transport"], route["transport"])
              and config["audit_path"] == str(run_dir / "mcp-audit.jsonl")
-             and config["provenance"] == "codex-session:" + manifest["session_id"],
+             and config["provenance"] == expected_provenance,
              "unbound_durable_gateway")
     from . import memory_config, learner_settings
     allowed = sorted(memory_config.allowed_tools(backend["memory"], READ_TOOLS | WRITE_TOOLS))

@@ -224,7 +224,8 @@ class Publications:
             _, memory = memory_config.resolve(self.config_path, self.plugin_root)
             transport = contexts.effective_transport(paths, memory_config.transport(memory))
             scope = operation_probe.probe_scope(transport, writer_fence=fence, expected_binding=binding)
-            context = contexts.seal_execution(paths, host="codex", request=request, state=state, excerpt=excerpt,
+            host_name = "antigravity" if request.get("admission", {}).get("source") == "antigravity" else "codex"
+            context = contexts.seal_execution(paths, host=host_name, request=request, state=state, excerpt=excerpt,
                 expected_next_parser=contexts._next_parser(excerpt), memory=memory, transport=transport,
                 scope=scope, writer_fence=fence, max_chars=config["max_chars"],
                 max_scan_bytes=config["max_scan_bytes"], provider_mode=provider_mode,
@@ -650,10 +651,15 @@ class Publications:
         """
         selected = self.paths(session_id)
         active = coordinator._active(selected, session_id)
+        is_v7_session = False
+        try:
+            is_v7_session = uuid.UUID(session_id).version == 7
+        except (ValueError, AttributeError, TypeError):
+            is_v7_session = False
         from . import residual_context, residual_publication
         residual_selected = (active is not None
                              and active[0]["input_evidence"].get("kind") == residual_publication.KIND)
-        if active is None:
+        if active is None and is_v7_session:
             residual_selected = residual_publication.needs_recovery(self.root, session_id)
         if residual_selected:
             _require(callable(self._residual_paths) and callable(self._residual_verify_locks),
@@ -684,7 +690,7 @@ class Publications:
             # execution or use an earlier active ticket after it was retired.
             return None
         legacy_selected = active is not None and active[0]["input_evidence"].get("kind") == legacy_reconciliation.KIND
-        if active is None:
+        if active is None and is_v7_session:
             legacy_selected = legacy_reconciliation.needs_recovery(self.root, session_id)
         if legacy_selected:
             _require(callable(self._legacy_paths) and callable(self._legacy_verify_locks),

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Fast POSIX launcher for Antigravity Engram hooks: bypasses slow pyenv bash shims
+# and runs Python in isolated (-I -B) mode while preserving stdin untouched.
+dir=${0%/*}
+[ "$dir" = "$0" ] && dir=.
+if [ -n "${ENGRAM_AGY_PYTHON:-}" ] && [ -x "${ENGRAM_AGY_PYTHON}" ]; then
+    exec "${ENGRAM_AGY_PYTHON}" -I -B -S "$dir/agy_engram_hook.py" "$@"
+fi
+for py in /opt/homebrew/bin/python3 "${HOME:-}"/.pyenv/versions/3.11.11/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -x "$py" ] && exec "$py" -I -B -S "$dir/agy_engram_hook.py" "$@"
+done
+exec python3 -B -S "$dir/agy_engram_hook.py" "$@"
