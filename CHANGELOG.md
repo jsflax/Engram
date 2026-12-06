@@ -4,6 +4,30 @@ All notable changes to Engram are documented in this file.
 
 > Formerly "ClaudeMemory" — renamed in v0.12.0 to be tool-agnostic.
 
+## [0.17.7] - 2026-12-06
+
+### Added
+
+- Sync v2 unified `memory-v2.sqlite` `ScopedLattice` storage and non-destructive
+  migrator (introduced across `v0.17.0`–`v0.17.6`), recall/advise topic filters,
+  `skipAutoConnect`, importance staleness exemption, and `X-Engram-Run-Id`.
+- Musl C stdlib import support in `EngramMemoryCore` for static Linux hooks.
+
+### Fixed
+
+- Enroll the Antigravity session learner, preserve inline tags, and detach the
+  Stop hook worker (`#96`).
+- Allow `swift-crypto` `3.0.0..<5.0.0` so Linux servers with `stripe-kit` resolve
+  cleanly (`#92`).
+
+### Changed
+
+- Pin `lattice` to published `4.0.2` (`a266b10e`) and `LatticeCore` to published
+  `4.0.5` (`3ca738f7`) across both root and Xcode `Package.resolved` lockfiles,
+  bringing in Sync v1 derived-handle `LocalHistoryMode` trigger preservation,
+  never-reused `swift_lattice` identity, `LatticeCache::evict()` re-entrancy
+  safety, and RAII `ctor_rollback_guard` constructor-unwind cleanup.
+
 ## [0.16.0] - 2026-11-14
 
 ### Added
