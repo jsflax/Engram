@@ -78,8 +78,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jsflax/lattice.git",
       "state" : {
-        "revision" : "6bf3809d4edf1795cf88bb649dae46b2a22ae0ed",
-        "version" : "4.0.1"
+        "revision" : "a266b10ef9e50688431db404b7f5a762f4e3b3d9",
+        "version" : "4.0.2"
       }
     },
     {
@@ -87,8 +87,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jsflax/LatticeCore.git",
       "state" : {
-        "revision" : "26ea9dbc5ccbd73ce7a14402eaad66f5b6f3ad28",
-        "version" : "4.0.4"
+        "revision" : "3ca738f7f6f23878c58a4571125c5d63fa1c8a6e",
+        "version" : "4.0.5"
       }
     },
     {
