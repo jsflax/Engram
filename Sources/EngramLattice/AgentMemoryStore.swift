@@ -50,7 +50,7 @@ public struct AgentMemoryStatus: Sendable, Codable, Equatable {
 
 public enum AgentMemoryStore {
     public static var schema: [any Model.Type] {
-        [Memory.self, Edge.self, Checkpoint.self, HookState.self, SyncConfig.self,
+        [Memory.self, Edge.self, EntityNode.self, EntityEdge.self, Checkpoint.self, HookState.self, SyncConfig.self,
          GroupProjectMap.self, AgentMemoryGraph.self, AgentMemoryTransferManifest.self, AgentMemoryWriterFence.self]
     }
 

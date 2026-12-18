@@ -142,6 +142,8 @@ struct AgentMemoryTransferTests {
         let fields: [(String, Set<String>, Set<String>)] = [
             (Memory.entityName, Set(Memory.properties.map { $0.0 }), ["globalId", "content", "topic", "project", "source", "embedding", "embeddingPending", "createdAt", "lastAccessedAt", "expiresAt", "accessCount", "importance", "isPrivate", "authorUserId", "deletedAt", "deletedBy", "modifiedAt"]),
             (Edge.entityName, Set(Edge.properties.map { $0.0 }), ["globalId", "sourceGlobalId", "targetGlobalId", "relation", "createdAt", "authorUserId", "deletedAt"]),
+            (EntityNode.entityName, Set(EntityNode.properties.map { $0.0 }), ["globalId", "entityId", "tenant", "kind", "canonicalSlug", "owningPillarSlug", "repo", "headCommitSha", "freshnessLeaseUntil", "visibility", "metadataJson", "updatedAt"]),
+            (EntityEdge.entityName, Set(EntityEdge.properties.map { $0.0 }), ["globalId", "edgeId", "tenant", "fromEntityId", "toEntityId", "relation", "aboutMemoryId", "commitSha", "updatedAt"]),
             (Checkpoint.entityName, Set(Checkpoint.properties.map { $0.0 }), ["globalId", "title", "status", "project", "plan", "progress", "context", "createdAt", "checkpointedAt"]),
             (HookState.entityName, Set(HookState.properties.map { $0.0 }), ["globalId", "key", "value", "updatedAt"]),
             (SyncConfig.entityName, Set(SyncConfig.properties.map { $0.0 }), ["globalId", "project", "policy", "exposedTeams", "updatedAt"]),

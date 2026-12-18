@@ -109,11 +109,11 @@ public enum MemorySchemaV3 {
  }
 
 public enum AgentMemorySchema {
-    public static let currentVersion = 6
+    public static let currentVersion = 7
     public static var migrations: [Int: Migration] {
         [4: Migration((from: MemorySchemaV3.Memory.self, to: EngramModels.Memory.self),
                       blocks: { old, new in
             new.embeddingPending = old.embedding.isEmpty
-        }), 5: Migration(), 6: Migration()]
+        }), 5: Migration(), 6: Migration(), 7: Migration()]
     }
 }

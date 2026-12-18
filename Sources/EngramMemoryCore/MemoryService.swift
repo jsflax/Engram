@@ -18,7 +18,7 @@ import Foundation
 
 /// A memory row as the contract sees it — the transport/DTO shape, never a
 /// live storage object.
-public struct MemoryRecord: Sendable, Codable, Identifiable {
+public struct MemoryRecord: Sendable, Codable, Equatable, Identifiable {
     public var id: UUID
     public var content: String
     public var topic: String?
@@ -60,7 +60,7 @@ public struct MemoryRecord: Sendable, Codable, Identifiable {
     }
 }
 
-public struct EdgeRecord: Sendable, Codable, Identifiable {
+public struct EdgeRecord: Sendable, Codable, Equatable, Identifiable {
     public var id: UUID
     public var sourceId: UUID
     public var targetId: UUID
@@ -221,14 +221,33 @@ public struct AdviseRequest: Sendable, Codable {
     public var topics: [String]?
     /// Overall character budget for the returned block.
     public var budget: Int
+    /// Backwards-compatible opt-in flag enriching advise output with bicameral
+    /// `"Authoritative Now"` entities and `about_entity` links.
+    public var includeEntities: Bool
 
     public init(prompt: String, project: String? = nil, topic: String? = nil,
-                topics: [String]? = nil, budget: Int = 4000) {
+                topics: [String]? = nil, budget: Int = 4000,
+                includeEntities: Bool = false) {
         self.prompt = prompt
         self.project = project
         self.topic = topic
         self.topics = topics
         self.budget = budget
+        self.includeEntities = includeEntities
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case prompt, project, topic, topics, budget, includeEntities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.prompt = try c.decode(String.self, forKey: .prompt)
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.topic = try c.decodeIfPresent(String.self, forKey: .topic)
+        self.topics = try c.decodeIfPresent([String].self, forKey: .topics)
+        self.budget = try c.decodeIfPresent(Int.self, forKey: .budget) ?? 4000
+        self.includeEntities = try c.decodeIfPresent(Bool.self, forKey: .includeEntities) ?? false
     }
 }
 
@@ -243,14 +262,22 @@ public struct AdviseResult: Sendable, Codable {
     /// Exact query and source-attributed hits for native advice cards.
     public var query: String?
     public var hits: [RecallHit]?
+    /// Optional `"Authoritative Now"` entity nodes matched when `includeEntities == true`.
+    public var entities: [EntityNodeRecord]?
+    /// Optional structural / `about_entity` edges matched when `includeEntities == true`.
+    public var entityEdges: [EntityEdgeRecord]?
 
     public init(block: String?, memoryIds: [UUID] = [], mode: RecallMode? = nil,
-                query: String? = nil, hits: [RecallHit]? = nil) {
+                query: String? = nil, hits: [RecallHit]? = nil,
+                entities: [EntityNodeRecord]? = nil,
+                entityEdges: [EntityEdgeRecord]? = nil) {
         self.block = block
         self.memoryIds = memoryIds
         self.mode = mode
         self.query = query
         self.hits = hits
+        self.entities = entities
+        self.entityEdges = entityEdges
     }
 }
 

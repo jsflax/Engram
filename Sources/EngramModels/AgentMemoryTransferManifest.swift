@@ -9,7 +9,7 @@ import Lattice
     public var sourceGraphId: UUID = UUID()
     public var sourceAgentId: UUID = UUID()
     public var formatVersion: Int = 1
-    public var schemaVersion: Int = 6
+    public var schemaVersion: Int = 7
     public var contentDigest: String = ""
     public var tableCountsJSON: String = "{}"
     public var createdAt: Date = Date()
