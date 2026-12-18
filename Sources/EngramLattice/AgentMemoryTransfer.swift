@@ -50,7 +50,10 @@ public struct AgentMemoryTransferLimits: Sendable {
 /// subsequent writes; no transport batching/order assumptions are required.
 public enum AgentMemoryTransfer {
     public static let formatVersion = 1
-    public static let coveredTables = ["AgentMemoryGraph", "Checkpoint", "Edge", "GroupProjectMap", "HookState", "Memory", "SyncConfig"]
+    public static let coveredTables = [
+        "AgentMemoryGraph", "Checkpoint", "Edge", "EntityEdge", "EntityNode",
+        "GroupProjectMap", "HookState", "Memory", "SyncConfig"
+    ]
 
     public static func seal(in lattice: Lattice, binding: AgentMemoryBinding,
                             limits: AgentMemoryTransferLimits = .init(),
@@ -170,6 +173,7 @@ public enum AgentMemoryTransfer {
         mutating func finish() -> String { hash.finalize().map { String(format: "%02x", $0) }.joined() }
     }
     private static func text(_ value: String) -> String { "s" + value }
+    private static func optionalText(_ value: String?) -> String { value.map { "s" + $0 } ?? "n" }
     private static func id(_ value: UUID?) -> String { value.map { "u" + $0.uuidString.lowercased() } ?? "n" }
     private static func number(_ value: Int) -> String { "i\(value)" }
     private static func boolean(_ value: Bool?) -> String { value.map { $0 ? "b1" : "b0" } ?? "n" }
@@ -204,6 +208,8 @@ public enum AgentMemoryTransfer {
         try table(AgentMemoryGraph.self) { [id($0.agentId), id($0.graphId)] }
         try table(Checkpoint.self) { [text($0.title), text($0.status), text($0.project), text($0.plan), text($0.progress), text($0.context), date($0.createdAt), date($0.checkpointedAt)] }
         try table(Edge.self) { [id($0.sourceGlobalId), id($0.targetGlobalId), text($0.relation.rawValue), date($0.createdAt), id($0.authorUserId), date($0.deletedAt)] }
+        try table(EntityEdge.self) { [id($0.edgeId), text($0.tenant), id($0.fromEntityId), id($0.toEntityId), text($0.relation), id($0.aboutMemoryId), optionalText($0.commitSha), date($0.updatedAt)] }
+        try table(EntityNode.self) { [id($0.entityId), text($0.tenant), text($0.kind), text($0.canonicalSlug), optionalText($0.owningPillarSlug), optionalText($0.repo), optionalText($0.headCommitSha), date($0.freshnessLeaseUntil), text($0.visibility), text($0.metadataJson), date($0.updatedAt)] }
         try table(GroupProjectMap.self) { [id($0.memberUserId), text($0.localProject), text($0.groupProject), date($0.updatedAt)] }
         try table(HookState.self) { [text($0.key.rawValue), text($0.value), date($0.updatedAt)] }
         try table(Memory.self) { row in

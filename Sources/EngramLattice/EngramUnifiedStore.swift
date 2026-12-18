@@ -94,6 +94,8 @@ public enum EngramUnifiedStore {
         [
             Memory.self,
             Edge.self,
+            EntityNode.self,
+            EntityEdge.self,
             Checkpoint.self,
             HookState.self,
             SessionState.self,
@@ -640,6 +642,20 @@ public enum EngramScopeManager {
         if lattice.modelTypes.contains(where: { $0.entityName == GroupProjectMap.entityName }) {
             for map in lattice.objects(GroupProjectMap.self).snapshot() {
                 if case .group(let gid) = scope(of: map) {
+                    candidateGroupIds.insert(gid)
+                }
+            }
+        }
+        if lattice.modelTypes.contains(where: { $0.entityName == EntityNode.entityName }) {
+            for node in lattice.objects(EntityNode.self).snapshot() {
+                if case .group(let gid) = scope(of: node) {
+                    candidateGroupIds.insert(gid)
+                }
+            }
+        }
+        if lattice.modelTypes.contains(where: { $0.entityName == EntityEdge.entityName }) {
+            for edge in lattice.objects(EntityEdge.self).snapshot() {
+                if case .group(let gid) = scope(of: edge) {
                     candidateGroupIds.insert(gid)
                 }
             }
